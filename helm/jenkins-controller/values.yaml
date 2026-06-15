@@ -1,0 +1,173 @@
+# ═══════════════════════════════════════════════════════════════════════════════
+# Helm Values - Jenkins Controller on EKS
+# ═══════════════════════════════════════════════════════════════════════════════
+# Chart: jenkinsci/jenkins (https://github.com/jenkinsci/helm-charts)
+# Deploy: helm upgrade --install jenkins jenkinsci/jenkins -f values.yaml
+# ═══════════════════════════════════════════════════════════════════════════════
+
+controller:
+  image: "jenkins/jenkins"
+  tag: "2.440.3-lts-jdk17"
+  imagePullPolicy: IfNotPresent
+
+  # ─── RESOURCE ALLOCATION ──────────────────────────────────────────────────
+  resources:
+    requests:
+      cpu: "2"
+      memory: "4Gi"
+    limits:
+      cpu: "4"
+      memory: "8Gi"
+
+  # ─── JVM OPTIONS ──────────────────────────────────────────────────────────
+  javaOpts: >-
+    -Xms2g -Xmx4g
+    -XX:+UseG1GC
+    -XX:+ParallelRefProcEnabled
+    -XX:+UseStringDeduplication
+    -Djenkins.install.runSetupWizard=false
+    -Dcasc.jenkins.config=/var/jenkins_home/casc_configs
+    -Dhudson.model.DirectoryBrowserSupport.CSP="sandbox allow-scripts; default-src 'self'"
+
+  # ─── SERVICE CONFIGURATION ────────────────────────────────────────────────
+  serviceType: ClusterIP
+  servicePort: 8080
+  agentListenerPort: 50000
+  agentListenerServiceType: ClusterIP
+
+  # ─── INGRESS (ALB) ────────────────────────────────────────────────────────
+  ingress:
+    enabled: true
+    apiVersion: "networking.k8s.io/v1"
+    ingressClassName: alb
+    annotations:
+      alb.ingress.kubernetes.io/scheme: internal
+      alb.ingress.kubernetes.io/target-type: ip
+      alb.ingress.kubernetes.io/certificate-arn: "${ACM_CERT_ARN}"
+      alb.ingress.kubernetes.io/listen-ports: '[{"HTTPS": 443}]'
+      alb.ingress.kubernetes.io/ssl-redirect: "443"
+      alb.ingress.kubernetes.io/healthcheck-path: /login
+      alb.ingress.kubernetes.io/healthcheck-interval-seconds: "15"
+      alb.ingress.kubernetes.io/healthy-threshold-count: "2"
+      alb.ingress.kubernetes.io/group.name: jenkins-platform
+    hostName: jenkins.corp.internal
+    path: /
+    pathType: Prefix
+
+  # ─── CONFIGURATION AS CODE ────────────────────────────────────────────────
+  JCasC:
+    defaultConfig: false  # We provide our own full config
+    configScripts: {}   # No inline scripts - all config comes from casc/ ConfigMap
+
+  # ─── CASC CONFIG FROM CONFIGMAP ────────────────────────────────────────────
+  sidecars:
+    configAutoReload:
+      enabled: true  # Hot-reload CasC changes without restart
+      image: kiwigrid/k8s-sidecar:1.25.3
+      reqRetryConnect: 10
+      folder: /var/jenkins_home/casc_configs
+      searchNamespace: jenkins-controllers
+
+  # ─── PERSISTENCE (EFS - ReadWriteMany for instant node failover) ─────────
+  # WHY EFS: If node dies, pod reschedules to ANY node in ANY AZ and
+  # mounts JENKINS_HOME instantly (no EBS detach/reattach delay).
+  # The PVC is pre-created by efs-storage.yaml (backed by EFS Access Point).
+  persistence:
+    enabled: true
+    existingClaim: "jenkins-controller-a-pvc"  # Pre-created EFS PVC
+    # storageClass and size are ignored when existingClaim is set (PVC is already bound)
+    # kept here as documentation only - Helm will not re-provision
+    storageClass: efs-sc
+    size: 50Gi
+    accessMode: ReadWriteMany  # KEY difference vs EBS (ReadWriteOnce)
+
+  # ─── NODE SCHEDULING ──────────────────────────────────────────────────────
+  nodeSelector:
+    role: jenkins-controller
+  tolerations:
+    - key: "dedicated"
+      operator: "Equal"
+      value: "jenkins-controller"
+      effect: "NoSchedule"
+  affinity:
+    podAntiAffinity:
+      requiredDuringSchedulingIgnoredDuringExecution:
+        - labelSelector:
+            matchExpressions:
+              - key: app.kubernetes.io/name
+                operator: In
+                values:
+                  - jenkins
+          topologyKey: kubernetes.io/hostname  # Spread controllers across nodes
+
+  # ─── PROBES ───────────────────────────────────────────────────────────────
+  healthProbes: true
+  probes:
+    startupProbe:
+      httpGet:
+        path: /login
+        port: http
+      failureThreshold: 30
+      periodSeconds: 10
+    livenessProbe:
+      httpGet:
+        path: /login
+        port: http
+      failureThreshold: 5
+      periodSeconds: 10
+      timeoutSeconds: 5
+    readinessProbe:
+      httpGet:
+        path: /login
+        port: http
+      failureThreshold: 3
+      periodSeconds: 5
+      timeoutSeconds: 3
+
+  # ─── PLUGINS (from plugins.txt) ───────────────────────────────────────────
+  installPlugins: false  # We manage plugins via init container
+  initContainerResources:
+    requests:
+      cpu: "500m"
+      memory: "512Mi"
+    limits:
+      cpu: "1"
+      memory: "1Gi"
+
+  # ─── ADDITIONAL VOLUMES ───────────────────────────────────────────────────
+  additionalExistingSecrets:
+    - name: jenkins-secrets
+      key: oidc-client-secret
+    - name: jenkins-secrets
+      key: gitlab-api-token
+    - name: jenkins-secrets
+      key: artifactory-password
+
+# ─── AGENT (disabled - we use Kubernetes plugin from CasC) ────────────────────
+agent:
+  enabled: false  # Agents provisioned dynamically by Kubernetes cloud in CasC
+
+# ─── SERVICE ACCOUNT (IRSA for AWS access) ──────────────────────────────────
+serviceAccount:
+  create: true
+  name: jenkins-controller-sa
+  annotations:
+    eks.amazonaws.com/role-arn: "arn:aws:iam::${AWS_ACCOUNT_ID}:role/jenkins-controller-irsa-role"
+
+# ─── RBAC ────────────────────────────────────────────────────────────────────
+rbac:
+  create: true
+  readSecrets: true
+
+# ─── BACKUP (CronJob for JENKINS_HOME) ──────────────────────────────────────
+backup:
+  enabled: true
+  schedule: "0 2 * * *"  # Daily at 2 AM
+  destination: "s3://jenkins-backups-${AWS_ACCOUNT_ID}/controllers/"
+  resources:
+    requests:
+      cpu: "500m"
+      memory: "512Mi"
+  env:
+    - name: AWS_REGION
+      value: "us-east-1"

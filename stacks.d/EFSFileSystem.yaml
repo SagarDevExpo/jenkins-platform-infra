@@ -1,0 +1,264 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >
+  Amazon EFS File System for Jenkins JENKINS_HOME persistence.
+  Multi-AZ mount targets ensure pod can reschedule to any node and
+  immediately access configuration state (no EBS detach/reattach delay).
+  
+  Why EFS over EBS for Jenkins:
+  - ReadWriteMany: pod can reschedule to ANY node instantly
+  - Multi-AZ: mount targets in each AZ = no single point of failure
+  - Node failure: new pod on different node mounts same filesystem immediately
+  - Elastic: no pre-provisioned size, grows/shrinks automatically
+  - Access Points: POSIX UID/GID enforcement (Jenkins runs as uid 1000)
+
+Parameters:
+  Environment:
+    Type: String
+    AllowedValues: [dev, staging, prod]
+    Default: prod
+  VpcId:
+    Type: AWS::SSM::Parameter::Value<String>
+    Default: /network/vpc/id
+  VpcCidr:
+    Type: String
+    Default: "10.0.0.0/16"
+    Description: VPC CIDR for NFS ingress rule
+  PrivateSubnet1:
+    Type: AWS::SSM::Parameter::Value<String>
+    Default: /network/private-subnet-1/id
+  PrivateSubnet2:
+    Type: AWS::SSM::Parameter::Value<String>
+    Default: /network/private-subnet-2/id
+  PrivateSubnet3:
+    Type: AWS::SSM::Parameter::Value<String>
+    Default: /network/private-subnet-3/id
+  ClusterSecurityGroupId:
+    Type: String
+    Description: EKS cluster security group (from EKSCluster stack output)
+
+Resources:
+  # ─── EFS SECURITY GROUP ───────────────────────────────────────────────────
+  # Only allows NFS (port 2049) from within the VPC CIDR
+  EFSMountTargetSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: "Amazon EFS mount target SG - Jenkins Platform"
+      VpcId: !Ref VpcId
+      SecurityGroupIngress:
+        # Allow NFS from VPC CIDR (EKS nodes)
+        - IpProtocol: tcp
+          FromPort: 2049
+          ToPort: 2049
+          CidrIp: !Ref VpcCidr
+          Description: "NFS from VPC (EKS nodes)"
+        # Allow NFS from EKS cluster security group
+        - IpProtocol: tcp
+          FromPort: 2049
+          ToPort: 2049
+          SourceSecurityGroupId: !Ref ClusterSecurityGroupId
+          Description: "NFS from EKS cluster SG"
+      Tags:
+        - Key: Name
+          Value: jenkins-efs-mount-target-sg
+        - Key: Platform
+          Value: jenkins-cicd
+
+  # ─── EFS FILE SYSTEM ──────────────────────────────────────────────────────
+  JenkinsEFSFileSystem:
+    Type: AWS::EFS::FileSystem
+    Properties:
+      CreationToken: !Sub 'jenkins-platform-${Environment}'
+      PerformanceMode: generalPurpose  # Use maxIO for >500+ agents
+      ThroughputMode: elastic          # Auto-scales throughput (better than bursting for CI)
+      Encrypted: true
+      KmsKeyId: !Ref EFSEncryptionKey
+      LifecyclePolicies:
+        # Move files not accessed in 30 days to Infrequent Access (cost savings)
+        - TransitionToIA: AFTER_30_DAYS
+        # Move back to Standard on next access
+        - TransitionToPrimaryStorageClass: AFTER_1_ACCESS
+      BackupPolicy:
+        Status: ENABLED  # AWS Backup integration
+      FileSystemTags:
+        - Key: Name
+          Value: !Sub 'jenkins-platform-efs-${Environment}'
+        - Key: Platform
+          Value: jenkins-cicd
+        - Key: Environment
+          Value: !Ref Environment
+
+  # ─── KMS KEY FOR EFS ENCRYPTION ───────────────────────────────────────────
+  EFSEncryptionKey:
+    Type: AWS::KMS::Key
+    Properties:
+      Description: "Encryption key for Jenkins EFS file system"
+      EnableKeyRotation: true
+      KeyPolicy:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: AllowRootAccount
+            Effect: Allow
+            Principal:
+              AWS: !Sub 'arn:aws:iam::${AWS::AccountId}:root'
+            Action: 'kms:*'
+            Resource: '*'
+          - Sid: AllowEFSService
+            Effect: Allow
+            Principal:
+              Service: elasticfilesystem.amazonaws.com
+            Action:
+              - kms:Encrypt
+              - kms:Decrypt
+              - kms:GenerateDataKey*
+              - kms:DescribeKey
+            Resource: '*'
+
+  EFSEncryptionKeyAlias:
+    Type: AWS::KMS::Alias
+    Properties:
+      AliasName: !Sub 'alias/jenkins-efs-${Environment}'
+      TargetKeyId: !Ref EFSEncryptionKey
+
+  # ─── MOUNT TARGETS (one per AZ for HA) ────────────────────────────────────
+  # If Jenkins pod reschedules to a different AZ, mount target is already there
+  MountTargetAZ1:
+    Type: AWS::EFS::MountTarget
+    Properties:
+      FileSystemId: !Ref JenkinsEFSFileSystem
+      SubnetId: !Ref PrivateSubnet1
+      SecurityGroups:
+        - !Ref EFSMountTargetSecurityGroup
+
+  MountTargetAZ2:
+    Type: AWS::EFS::MountTarget
+    Properties:
+      FileSystemId: !Ref JenkinsEFSFileSystem
+      SubnetId: !Ref PrivateSubnet2
+      SecurityGroups:
+        - !Ref EFSMountTargetSecurityGroup
+
+  MountTargetAZ3:
+    Type: AWS::EFS::MountTarget
+    Properties:
+      FileSystemId: !Ref JenkinsEFSFileSystem
+      SubnetId: !Ref PrivateSubnet3
+      SecurityGroups:
+        - !Ref EFSMountTargetSecurityGroup
+
+  # ─── EFS ACCESS POINTS ────────────────────────────────────────────────────
+  # Access Points enforce POSIX identity (Jenkins runs as uid/gid 1000)
+  # Each controller gets its own access point = isolated JENKINS_HOME
+
+  # Controller A - JENKINS_HOME
+  ControllerAAccessPoint:
+    Type: AWS::EFS::AccessPoint
+    Properties:
+      FileSystemId: !Ref JenkinsEFSFileSystem
+      PosixUser:
+        Uid: "1000"   # Jenkins user
+        Gid: "1000"   # Jenkins group
+      RootDirectory:
+        Path: "/jenkins/controller-a"
+        CreationInfo:
+          OwnerUid: "1000"
+          OwnerGid: "1000"
+          Permissions: "755"
+      AccessPointTags:
+        - Key: Name
+          Value: jenkins-controller-a
+        - Key: Controller
+          Value: controller-a
+
+  # Controller B - JENKINS_HOME
+  ControllerBAccessPoint:
+    Type: AWS::EFS::AccessPoint
+    Properties:
+      FileSystemId: !Ref JenkinsEFSFileSystem
+      PosixUser:
+        Uid: "1000"
+        Gid: "1000"
+      RootDirectory:
+        Path: "/jenkins/controller-b"
+        CreationInfo:
+          OwnerUid: "1000"
+          OwnerGid: "1000"
+          Permissions: "755"
+      AccessPointTags:
+        - Key: Name
+          Value: jenkins-controller-b
+        - Key: Controller
+          Value: controller-b
+
+  # Shared workspace (for shared caches, artifacts between controllers)
+  SharedCacheAccessPoint:
+    Type: AWS::EFS::AccessPoint
+    Properties:
+      FileSystemId: !Ref JenkinsEFSFileSystem
+      PosixUser:
+        Uid: "1000"
+        Gid: "1000"
+      RootDirectory:
+        Path: "/jenkins/shared-cache"
+        CreationInfo:
+          OwnerUid: "1000"
+          OwnerGid: "1000"
+          Permissions: "755"
+      AccessPointTags:
+        - Key: Name
+          Value: jenkins-shared-cache
+
+  # ─── SSM PARAMETERS (consumed by Helm/K8s manifests) ──────────────────────
+  EFSFileSystemIdParam:
+    Type: AWS::SSM::Parameter
+    Properties:
+      Name: /platform/jenkins/efs-filesystem-id
+      Type: String
+      Value: !Ref JenkinsEFSFileSystem
+      Description: "EFS File System ID for Jenkins JENKINS_HOME"
+
+  ControllerAAccessPointParam:
+    Type: AWS::SSM::Parameter
+    Properties:
+      Name: /platform/jenkins/efs-access-point-controller-a
+      Type: String
+      Value: !Ref ControllerAAccessPoint
+
+  ControllerBAccessPointParam:
+    Type: AWS::SSM::Parameter
+    Properties:
+      Name: /platform/jenkins/efs-access-point-controller-b
+      Type: String
+      Value: !Ref ControllerBAccessPoint
+
+  SharedCacheAccessPointParam:
+    Type: AWS::SSM::Parameter
+    Properties:
+      Name: /platform/jenkins/efs-access-point-shared-cache
+      Type: String
+      Value: !Ref SharedCacheAccessPoint
+
+Outputs:
+  FileSystemId:
+    Value: !Ref JenkinsEFSFileSystem
+    Export:
+      Name: !Sub 'jenkins-platform:${Environment}:efs-filesystem-id'
+  FileSystemArn:
+    Value: !GetAtt JenkinsEFSFileSystem.Arn
+    Export:
+      Name: !Sub 'jenkins-platform:${Environment}:efs-filesystem-arn'
+  ControllerAAccessPointId:
+    Value: !Ref ControllerAAccessPoint
+    Export:
+      Name: !Sub 'jenkins-platform:${Environment}:efs-ap-controller-a'
+  ControllerBAccessPointId:
+    Value: !Ref ControllerBAccessPoint
+    Export:
+      Name: !Sub 'jenkins-platform:${Environment}:efs-ap-controller-b'
+  SharedCacheAccessPointId:
+    Value: !Ref SharedCacheAccessPoint
+    Export:
+      Name: !Sub 'jenkins-platform:${Environment}:efs-ap-shared-cache'
+  SecurityGroupId:
+    Value: !Ref EFSMountTargetSecurityGroup
+    Export:
+      Name: !Sub 'jenkins-platform:${Environment}:efs-sg-id'

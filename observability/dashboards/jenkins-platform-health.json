@@ -1,0 +1,154 @@
+{
+  "annotations": {
+    "list": []
+  },
+  "title": "Jenkins Platform Health",
+  "description": "CI/CD Platform observability - queue depth, build times, agent utilization, SLOs",
+  "panels": [
+    {
+      "title": "Build Queue Depth",
+      "type": "timeseries",
+      "datasource": "Prometheus",
+      "targets": [
+        {
+          "expr": "jenkins_queue_size_value",
+          "legendFormat": "Queue Size"
+        }
+      ],
+      "thresholds": [
+        { "value": 20, "color": "yellow", "label": "Warning" },
+        { "value": 50, "color": "red", "label": "Critical" }
+      ],
+      "gridPos": { "x": 0, "y": 0, "w": 8, "h": 8 }
+    },
+    {
+      "title": "P95 Build Duration (minutes)",
+      "type": "timeseries",
+      "datasource": "Prometheus",
+      "targets": [
+        {
+          "expr": "histogram_quantile(0.95, rate(jenkins_builds_duration_milliseconds_history_bucket[5m])) / 60000",
+          "legendFormat": "P95 Build Time"
+        },
+        {
+          "expr": "histogram_quantile(0.50, rate(jenkins_builds_duration_milliseconds_history_bucket[5m])) / 60000",
+          "legendFormat": "P50 Build Time"
+        }
+      ],
+      "thresholds": [
+        { "value": 10, "color": "red", "label": "SLO: 10min" }
+      ],
+      "gridPos": { "x": 8, "y": 0, "w": 8, "h": 8 }
+    },
+    {
+      "title": "Agent Utilization",
+      "type": "gauge",
+      "datasource": "Prometheus",
+      "targets": [
+        {
+          "expr": "(jenkins_executor_in_use_value / jenkins_executor_count_value) * 100",
+          "legendFormat": "Utilization %"
+        }
+      ],
+      "thresholds": [
+        { "value": 70, "color": "green" },
+        { "value": 85, "color": "yellow" },
+        { "value": 95, "color": "red" }
+      ],
+      "gridPos": { "x": 16, "y": 0, "w": 8, "h": 8 }
+    },
+    {
+      "title": "Builds by Status (last 1h)",
+      "type": "piechart",
+      "datasource": "Prometheus",
+      "targets": [
+        { "expr": "increase(jenkins_builds_success_total[1h])", "legendFormat": "Success" },
+        { "expr": "increase(jenkins_builds_failed_total[1h])", "legendFormat": "Failed" },
+        { "expr": "increase(jenkins_builds_unstable_total[1h])", "legendFormat": "Unstable" }
+      ],
+      "gridPos": { "x": 0, "y": 8, "w": 8, "h": 8 }
+    },
+    {
+      "title": "Active Agents (by type)",
+      "type": "timeseries",
+      "datasource": "Prometheus",
+      "targets": [
+        {
+          "expr": "count(kube_pod_info{namespace=~\"jenkins-agents.*\", pod=~\".*spot.*\"})",
+          "legendFormat": "Spot Agents"
+        },
+        {
+          "expr": "count(kube_pod_info{namespace=~\"jenkins-agents.*\", pod=~\".*ondemand.*\"})",
+          "legendFormat": "On-Demand Agents"
+        }
+      ],
+      "gridPos": { "x": 8, "y": 8, "w": 8, "h": 8 }
+    },
+    {
+      "title": "Spot Interruptions (last 24h)",
+      "type": "stat",
+      "datasource": "Prometheus",
+      "targets": [
+        {
+          "expr": "increase(karpenter_nodes_terminated{reason=\"interruption\"}[24h])",
+          "legendFormat": "Interruptions"
+        }
+      ],
+      "gridPos": { "x": 16, "y": 8, "w": 8, "h": 8 }
+    },
+    {
+      "title": "DORA Metrics - Deployment Frequency (deploys/day)",
+      "type": "stat",
+      "datasource": "Prometheus",
+      "targets": [
+        {
+          "expr": "increase(jenkins_builds_success_total{jenkins_job=~\".*deploy.*\"}[24h])",
+          "legendFormat": "Deploys/Day"
+        }
+      ],
+      "gridPos": { "x": 0, "y": 16, "w": 6, "h": 6 }
+    },
+    {
+      "title": "DORA - Lead Time for Changes (minutes)",
+      "type": "stat",
+      "datasource": "Prometheus",
+      "targets": [
+        {
+          "expr": "histogram_quantile(0.50, rate(jenkins_builds_duration_milliseconds_history_bucket{jenkins_job=~\".*main.*\"}[24h])) / 60000",
+          "legendFormat": "Median Lead Time"
+        }
+      ],
+      "gridPos": { "x": 6, "y": 16, "w": 6, "h": 6 }
+    },
+    {
+      "title": "DORA - Change Failure Rate",
+      "type": "stat",
+      "datasource": "Prometheus",
+      "targets": [
+        {
+          "expr": "rate(jenkins_builds_failed_total{jenkins_job=~\".*deploy.*\"}[7d]) / rate(jenkins_builds_last_build_start_time_milliseconds{jenkins_job=~\".*deploy.*\"}[7d]) * 100",
+          "legendFormat": "Failure Rate %"
+        }
+      ],
+      "gridPos": { "x": 12, "y": 16, "w": 6, "h": 6 }
+    },
+    {
+      "title": "JVM Heap Usage (Controller)",
+      "type": "timeseries",
+      "datasource": "Prometheus",
+      "targets": [
+        {
+          "expr": "jvm_memory_bytes_used{job=\"jenkins\", area=\"heap\"} / 1024 / 1024",
+          "legendFormat": "Used (MB)"
+        },
+        {
+          "expr": "jvm_memory_bytes_max{job=\"jenkins\", area=\"heap\"} / 1024 / 1024",
+          "legendFormat": "Max (MB)"
+        }
+      ],
+      "gridPos": { "x": 18, "y": 16, "w": 6, "h": 6 }
+    }
+  ],
+  "time": { "from": "now-6h", "to": "now" },
+  "refresh": "30s"
+}

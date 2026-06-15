@@ -1,0 +1,10 @@
+{
+  "AWS_REGION": "us-east-1",
+  "EKS_CLUSTER_NAME": "jenkins-cicd-cluster",
+  "STACKNAME": "jenkins-platform",
+  "DOMAIN": "jenkins.corp.internal",
+  "ENVIRONMENT": "prod",
+  "KARPENTER_VERSION": "v0.34.0",
+  "JENKINS_VERSION": "2.440.3-lts-jdk17",
+  "HELM_CHART_VERSION": "5.1.5"
+}

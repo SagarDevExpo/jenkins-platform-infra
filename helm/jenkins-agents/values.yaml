@@ -1,0 +1,121 @@
+# ═══════════════════════════════════════════════════════════════════════════════
+# Helm Values - Jenkins Agent Autoscaling on EKS
+# ═══════════════════════════════════════════════════════════════════════════════
+# This chart deploys Karpenter provisioners + KEDA scalers for agent autoscaling.
+# Agents themselves are provisioned by Jenkins Kubernetes plugin (in CasC),
+# but the NODES they land on are managed by Karpenter.
+# ═══════════════════════════════════════════════════════════════════════════════
+
+# ─── KARPENTER PROVISIONER (replaces Cluster Autoscaler) ─────────────────────
+karpenter:
+  enabled: true
+
+  # Spot provisioner for standard builds
+  provisioners:
+    - name: jenkins-agents-spot
+      requirements:
+        - key: "karpenter.sh/capacity-type"
+          operator: In
+          values: ["spot"]
+        - key: "kubernetes.io/arch"
+          operator: In
+          values: ["amd64"]
+        - key: "node.kubernetes.io/instance-type"
+          operator: In
+          values:
+            # Diversified instance types - reduces Spot interruption risk
+            - c6i.2xlarge   # Compute optimized (builds)
+            - c5.2xlarge    # Compute optimized (fallback)
+            - c6a.2xlarge   # AMD compute (cheaper)
+            - m6i.2xlarge   # General purpose
+            - m5.2xlarge    # General purpose (fallback)
+            - r6i.xlarge    # Memory optimized (for large test suites)
+            - c6i.4xlarge   # Large compute (EDA workloads)
+            - m6i.4xlarge   # Large general (HPC)
+        - key: "topology.kubernetes.io/zone"
+          operator: In
+          values:
+            - us-east-1a
+            - us-east-1b
+            - us-east-1c
+      limits:
+        resources:
+          cpu: "400"         # Max 400 vCPUs across all Spot agents
+          memory: "800Gi"    # Max 800Gi memory
+      taints:
+        - key: dedicated
+          value: jenkins-agent
+          effect: NoSchedule
+      labels:
+        role: jenkins-agent
+        capacity-type: spot
+        platform: jenkins-cicd
+      ttlSecondsAfterEmpty: 30      # Scale down fast when idle
+      ttlSecondsUntilExpired: 86400 # Recycle nodes daily for security patches
+      consolidation:
+        enabled: true  # Karpenter consolidates under-utilized nodes
+
+    # On-Demand provisioner for critical/release builds
+    - name: jenkins-agents-critical
+      requirements:
+        - key: "karpenter.sh/capacity-type"
+          operator: In
+          values: ["on-demand"]
+        - key: "kubernetes.io/arch"
+          operator: In
+          values: ["amd64"]
+        - key: "node.kubernetes.io/instance-type"
+          operator: In
+          values:
+            - c6i.2xlarge
+            - m6i.2xlarge
+            - c6i.4xlarge
+      limits:
+        resources:
+          cpu: "80"
+          memory: "160Gi"
+      taints:
+        - key: dedicated
+          value: jenkins-agent-critical
+          effect: NoSchedule
+      labels:
+        role: jenkins-agent
+        capacity-type: on-demand
+        priority: critical
+        platform: jenkins-cicd
+      ttlSecondsAfterEmpty: 300     # Keep warm for 5 min between jobs
+      consolidation:
+        enabled: false  # Don't consolidate critical nodes
+
+# ─── SPOT INTERRUPTION HANDLING ──────────────────────────────────────────────
+spotInterruptionHandler:
+  enabled: true
+  # AWS Node Termination Handler (NTH) - gracefully drains pods on Spot reclaim
+  image: public.ecr.aws/aws-ec2/aws-node-termination-handler:1.22.0
+  enableSpotInterruptionDraining: true
+  enableScheduledEventDraining: true
+  enableRebalanceMonitoring: true
+  # Webhook notification to Jenkins to re-queue interrupted jobs
+  webhookURL: "http://jenkins-controller.jenkins-controllers.svc.cluster.local:8080/jenkins/spot-interruption"
+
+# ─── CLUSTER AUTOSCALER (fallback if Karpenter not available) ────────────────
+clusterAutoscaler:
+  enabled: false  # Using Karpenter instead
+  # Uncomment below if using Cluster Autoscaler instead of Karpenter
+  # image: registry.k8s.io/autoscaling/cluster-autoscaler:v1.29.0
+  # extraArgs:
+  #   scale-down-delay-after-add: "5m"
+  #   scale-down-unneeded-time: "2m"
+  #   skip-nodes-with-local-storage: "false"
+  #   expander: "least-waste"
+  #   balance-similar-node-groups: "true"
+  #   max-node-provision-time: "5m"
+
+# ─── METRICS (for observability) ─────────────────────────────────────────────
+metrics:
+  serviceMonitor:
+    enabled: true
+    namespace: monitoring
+    labels:
+      release: prometheus
+    interval: 30s

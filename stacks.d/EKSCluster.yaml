@@ -1,0 +1,273 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >
+  EKS Cluster for Jenkins CI/CD Platform.
+  Multi-AZ, private endpoint, envelope encryption, OIDC for IRSA.
+
+Parameters:
+  Environment:
+    Type: String
+    AllowedValues: [dev, staging, prod]
+    Default: prod
+  ClusterName:
+    Type: String
+    Default: jenkins-cicd-cluster
+  KubernetesVersion:
+    Type: String
+    Default: '1.29'
+  VpcId:
+    Type: AWS::SSM::Parameter::Value<String>
+    Default: /network/vpc/id
+  PrivateSubnet1:
+    Type: AWS::SSM::Parameter::Value<String>
+    Default: /network/private-subnet-1/id
+  PrivateSubnet2:
+    Type: AWS::SSM::Parameter::Value<String>
+    Default: /network/private-subnet-2/id
+  PrivateSubnet3:
+    Type: AWS::SSM::Parameter::Value<String>
+    Default: /network/private-subnet-3/id
+
+Resources:
+  # ─── EKS CLUSTER ──────────────────────────────────────────────────────────
+  EKSCluster:
+    Type: AWS::EKS::Cluster
+    Properties:
+      Name: !Ref ClusterName
+      Version: !Ref KubernetesVersion
+      RoleArn: !GetAtt EKSClusterRole.Arn
+      ResourcesVpcConfig:
+        SubnetIds:
+          - !Ref PrivateSubnet1
+          - !Ref PrivateSubnet2
+          - !Ref PrivateSubnet3
+        SecurityGroupIds:
+          - !Ref ClusterSecurityGroup
+        EndpointPublicAccess: false
+        EndpointPrivateAccess: true
+      EncryptionConfig:
+        - Provider:
+            KeyArn: !GetAtt EKSEncryptionKey.Arn
+          Resources:
+            - secrets
+      Logging:
+        ClusterLogging:
+          EnabledTypes:
+            - Type: api
+            - Type: audit
+            - Type: authenticator
+            - Type: controllerManager
+            - Type: scheduler
+      Tags:
+        - Key: Platform
+          Value: jenkins-cicd
+        - Key: Environment
+          Value: !Ref Environment
+        - Key: ManagedBy
+          Value: cloudformation
+
+  # ─── OIDC PROVIDER (for IRSA - IAM Roles for Service Accounts) ────────────
+  OIDCProvider:
+    Type: AWS::IAM::OIDCProvider
+    DependsOn: EKSCluster
+    Properties:
+      Url: !GetAtt EKSCluster.OpenIdConnectIssuerUrl
+      ClientIdList:
+        - sts.amazonaws.com
+      ThumbprintList:
+        - 9e99a48a9960b14926bb7f3b02e22da2b0ab7280
+
+  # ─── KMS KEY FOR ENVELOPE ENCRYPTION ──────────────────────────────────────
+  EKSEncryptionKey:
+    Type: AWS::KMS::Key
+    Properties:
+      Description: EKS secrets encryption key for Jenkins platform
+      EnableKeyRotation: true
+      KeyPolicy:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: AllowRootAccount
+            Effect: Allow
+            Principal:
+              AWS: !Sub 'arn:aws:iam::${AWS::AccountId}:root'
+            Action: 'kms:*'
+            Resource: '*'
+          - Sid: AllowEKSService
+            Effect: Allow
+            Principal:
+              Service: eks.amazonaws.com
+            Action:
+              - kms:Encrypt
+              - kms:Decrypt
+              - kms:CreateGrant
+              - kms:DescribeKey
+            Resource: '*'
+
+  EKSEncryptionKeyAlias:
+    Type: AWS::KMS::Alias
+    Properties:
+      AliasName: !Sub 'alias/eks-${ClusterName}-secrets'
+      TargetKeyId: !Ref EKSEncryptionKey
+
+  # ─── CLUSTER IAM ROLE ─────────────────────────────────────────────────────
+  EKSClusterRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub '${ClusterName}-cluster-role'
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: eks.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/AmazonEKSClusterPolicy
+        - arn:aws:iam::aws:policy/AmazonEKSVPCResourceController
+
+  # ─── CLUSTER SECURITY GROUP ───────────────────────────────────────────────
+  ClusterSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: EKS Cluster Security Group - Jenkins Platform
+      VpcId: !Ref VpcId
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 443
+          ToPort: 443
+          CidrIp: 10.0.0.0/8
+          Description: Allow HTTPS from corporate network
+      Tags:
+        - Key: Name
+          Value: !Sub '${ClusterName}-cluster-sg'
+
+  # ─── CLUSTER ADDONS ───────────────────────────────────────────────────────
+  VpcCniAddon:
+    Type: AWS::EKS::Addon
+    DependsOn: EKSCluster
+    Properties:
+      ClusterName: !Ref ClusterName
+      AddonName: vpc-cni
+      AddonVersion: v1.16.0-eksbuild.1
+      ResolveConflicts: OVERWRITE
+
+  CoreDnsAddon:
+    Type: AWS::EKS::Addon
+    DependsOn: EKSCluster
+    Properties:
+      ClusterName: !Ref ClusterName
+      AddonName: coredns
+      AddonVersion: v1.11.1-eksbuild.6
+      ResolveConflicts: OVERWRITE
+
+  KubeProxyAddon:
+    Type: AWS::EKS::Addon
+    DependsOn: EKSCluster
+    Properties:
+      ClusterName: !Ref ClusterName
+      AddonName: kube-proxy
+      AddonVersion: v1.29.1-eksbuild.2
+      ResolveConflicts: OVERWRITE
+
+  EbsCsiAddon:
+    Type: AWS::EKS::Addon
+    DependsOn: EKSCluster
+    Properties:
+      ClusterName: !Ref ClusterName
+      AddonName: aws-ebs-csi-driver
+      AddonVersion: v1.28.0-eksbuild.1
+      ServiceAccountRoleArn: !GetAtt EBSCSIDriverRole.Arn
+      ResolveConflicts: OVERWRITE
+
+  # ─── EFS CSI DRIVER (for Jenkins JENKINS_HOME persistence) ────────────────
+  # Enables pods to mount EFS file systems as persistent volumes.
+  # Required for ReadWriteMany access mode (instant failover across AZs).
+  EfsCsiAddon:
+    Type: AWS::EKS::Addon
+    DependsOn: EKSCluster
+    Properties:
+      ClusterName: !Ref ClusterName
+      AddonName: aws-efs-csi-driver
+      AddonVersion: v2.0.1-eksbuild.1
+      ServiceAccountRoleArn: !GetAtt EFSCSIDriverRole.Arn
+      ResolveConflicts: OVERWRITE
+
+  # ─── EBS CSI DRIVER IRSA ROLE ─────────────────────────────────────────────
+  EBSCSIDriverRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub '${ClusterName}-ebs-csi-driver'
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Federated: !Ref OIDCProvider
+            Action: sts:AssumeRoleWithWebIdentity
+            Condition:
+              StringEquals:
+                !Sub '${EKSCluster.OpenIdConnectIssuerUrl}:sub': 'system:serviceaccount:kube-system:ebs-csi-controller-sa'
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AmazonEBSCSIDriverPolicy
+
+  # ─── EFS CSI DRIVER IRSA ROLE ─────────────────────────────────────────────
+  EFSCSIDriverRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub '${ClusterName}-efs-csi-driver'
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Federated: !Ref OIDCProvider
+            Action: sts:AssumeRoleWithWebIdentity
+            Condition:
+              StringEquals:
+                !Sub '${EKSCluster.OpenIdConnectIssuerUrl}:sub': 'system:serviceaccount:kube-system:efs-csi-controller-sa'
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AmazonEFSCSIDriverPolicy
+
+  # ─── FSX CSI DRIVER IRSA ROLE ─────────────────────────────────────────────
+  # Used by the FSx CSI driver for the EDA/HPC Lustre workspace PV.
+  FSxCSIDriverRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub '${ClusterName}-fsx-csi-driver'
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Federated: !Ref OIDCProvider
+            Action: sts:AssumeRoleWithWebIdentity
+            Condition:
+              StringEquals:
+                !Sub '${EKSCluster.OpenIdConnectIssuerUrl}:sub': 'system:serviceaccount:kube-system:fsx-csi-controller-sa'
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/AmazonFSxFullAccess
+
+Outputs:
+  ClusterName:
+    Value: !Ref EKSCluster
+    Export:
+      Name: !Sub 'jenkins-platform:${Environment}:cluster-name'
+  ClusterEndpoint:
+    Value: !GetAtt EKSCluster.Endpoint
+    Export:
+      Name: !Sub 'jenkins-platform:${Environment}:cluster-endpoint'
+  ClusterSecurityGroupId:
+    Value: !Ref ClusterSecurityGroup
+    Export:
+      Name: !Sub 'jenkins-platform:${Environment}:cluster-sg'
+  OIDCProviderArn:
+    Value: !Ref OIDCProvider
+    Export:
+      Name: !Sub 'jenkins-platform:${Environment}:oidc-provider-arn'
+  OIDCIssuerUrl:
+    Value: !GetAtt EKSCluster.OpenIdConnectIssuerUrl
+    Export:
+      Name: !Sub 'jenkins-platform:${Environment}:oidc-issuer-url'
+  FSxCSIDriverRoleArn:
+    Value: !GetAtt FSxCSIDriverRole.Arn
+    Export:
+      Name: !Sub 'jenkins-platform:${Environment}:fsx-csi-driver-role-arn'

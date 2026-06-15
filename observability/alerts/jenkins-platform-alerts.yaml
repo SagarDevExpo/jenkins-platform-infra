@@ -1,0 +1,128 @@
+# ═══════════════════════════════════════════════════════════════════════════════
+# Observability - Prometheus Alerting Rules for Jenkins Platform
+# ═══════════════════════════════════════════════════════════════════════════════
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: jenkins-platform-alerts
+  namespace: monitoring
+  labels:
+    release: prometheus
+    app: jenkins-platform
+spec:
+  groups:
+    # ─── BUILD QUEUE SLO ─────────────────────────────────────────────────────
+    - name: jenkins.queue
+      rules:
+        - alert: JenkinsBuildQueueTooDeep
+          expr: jenkins_queue_size_value > 20
+          for: 5m
+          labels:
+            severity: warning
+            team: platform-engineering
+          annotations:
+            summary: "Jenkins build queue depth > 20 for 5min"
+            description: "Queue depth: {{ $value }}. Consider scaling agents or investigating blocked executors."
+            runbook: "https://wiki.internal/runbooks/jenkins-queue-depth"
+
+        - alert: JenkinsBuildQueueCritical
+          expr: jenkins_queue_size_value > 50
+          for: 2m
+          labels:
+            severity: critical
+            team: platform-engineering
+          annotations:
+            summary: "CRITICAL: Jenkins build queue depth > 50"
+            description: "Queue depth: {{ $value }}. Agents may be exhausted or node scaling failed."
+
+    # ─── BUILD TIME SLO ──────────────────────────────────────────────────────
+    - name: jenkins.build-time
+      rules:
+        - alert: JenkinsBuildTimeSLOBreach
+          expr: |
+            histogram_quantile(0.95,
+              rate(jenkins_builds_duration_milliseconds_history_bucket{jenkins_job!~".*seed.*"}[1h])
+            ) > 600000
+          for: 15m
+          labels:
+            severity: warning
+            team: platform-engineering
+          annotations:
+            summary: "P95 build time > 10 minutes (SLO breach)"
+            description: "P95 build time is {{ $value | humanizeDuration }}. Target SLO: 10min."
+
+    # ─── AGENT HEALTH ────────────────────────────────────────────────────────
+    - name: jenkins.agents
+      rules:
+        - alert: JenkinsNoAgentsAvailable
+          expr: jenkins_node_online_value == 0
+          for: 3m
+          labels:
+            severity: critical
+            team: platform-engineering
+          annotations:
+            summary: "No Jenkins agents online"
+            description: "All agents are offline. Check Karpenter scaling, Spot interruptions, or node group health."
+
+        - alert: JenkinsAgentHighUtilization
+          expr: |
+            (jenkins_node_builds_count / jenkins_node_online_value) > 0.9
+          for: 10m
+          labels:
+            severity: warning
+          annotations:
+            summary: "Jenkins agent utilization > 90%"
+            description: "Agents at {{ $value | humanizePercentage }} capacity. Scale-up may be needed."
+
+    # ─── CONTROLLER HEALTH ───────────────────────────────────────────────────
+    - name: jenkins.controller
+      rules:
+        - alert: JenkinsControllerDown
+          expr: up{job="jenkins"} == 0
+          for: 1m
+          labels:
+            severity: critical
+            team: platform-engineering
+            pagerduty: "true"
+          annotations:
+            summary: "Jenkins controller is DOWN"
+            description: "Controller {{ $labels.instance }} is unreachable. Check pod health and node status."
+
+        - alert: JenkinsHighMemoryUsage
+          expr: |
+            jvm_memory_bytes_used{job="jenkins", area="heap"} /
+            jvm_memory_bytes_max{job="jenkins", area="heap"} > 0.85
+          for: 5m
+          labels:
+            severity: warning
+          annotations:
+            summary: "Jenkins controller heap usage > 85%"
+            description: "Heap at {{ $value | humanizePercentage }}. May need GC tuning or memory increase."
+
+    # ─── PIPELINE FAILURE RATE ───────────────────────────────────────────────
+    - name: jenkins.failures
+      rules:
+        - alert: JenkinsHighFailureRate
+          expr: |
+            rate(jenkins_builds_failed_total[1h]) /
+            rate(jenkins_builds_last_build_start_time_milliseconds[1h]) > 0.3
+          for: 30m
+          labels:
+            severity: warning
+          annotations:
+            summary: "Pipeline failure rate > 30% in last hour"
+            description: "{{ $value | humanizePercentage }} of builds are failing. Check for infrastructure issues."
+
+    # ─── SPOT INTERRUPTIONS ──────────────────────────────────────────────────
+    - name: jenkins.spot
+      rules:
+        - alert: HighSpotInterruptionRate
+          expr: |
+            rate(karpenter_nodes_terminated{reason="interruption"}[1h]) > 5
+          for: 10m
+          labels:
+            severity: warning
+            team: platform-engineering
+          annotations:
+            summary: "High Spot interruption rate (>5/hr)"
+            description: "{{ $value }} Spot interruptions in last hour. Consider diversifying instance types or switching critical builds to On-Demand."

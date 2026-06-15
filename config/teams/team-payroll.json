@@ -1,0 +1,66 @@
+{
+  "teamName": "payroll",
+  "displayName": "Payroll Services",
+  "controller": "controller-a",
+  "folder": "payroll",
+  "ownerGroup": "team-payroll",
+  "slackChannel": "#payroll-ci",
+  "repositories": [
+    {
+      "name": "payroll-api",
+      "url": "https://gitlab.internal/payroll/payroll-api.git",
+      "branch": "main",
+      "pipelineType": "java-microservice"
+    },
+    {
+      "name": "payroll-worker",
+      "url": "https://gitlab.internal/payroll/payroll-worker.git",
+      "branch": "main",
+      "pipelineType": "java-microservice"
+    },
+    {
+      "name": "payroll-batch",
+      "url": "https://gitlab.internal/payroll/payroll-batch.git",
+      "branch": "main",
+      "pipelineType": "java-batch"
+    }
+  ],
+  "credentials": [
+    {
+      "id": "payroll-db-creds",
+      "type": "usernamePassword",
+      "ssmPath": "/teams/payroll/db-credentials"
+    },
+    {
+      "id": "payroll-api-key",
+      "type": "secretText",
+      "ssmPath": "/teams/payroll/api-key"
+    }
+  ],
+  "sharedLibrary": {
+    "name": "jenkins-shared-library",
+    "version": "v2.1",
+    "implicit": true
+  },
+  "resourceQuota": {
+    "maxConcurrentBuilds": 10,
+    "cpuRequest": "20",
+    "cpuLimit": "40",
+    "memoryRequest": "40Gi",
+    "memoryLimit": "80Gi",
+    "maxPods": 20
+  },
+  "agentConfig": {
+    "defaultLabel": "docker",
+    "allowedLabels": ["docker", "dind", "large"],
+    "maxJobDuration": 3600,
+    "spotOnly": true
+  },
+  "notifications": {
+    "slack": {
+      "channel": "#payroll-ci",
+      "onFailure": true,
+      "onRecovery": true
+    }
+  }
+}

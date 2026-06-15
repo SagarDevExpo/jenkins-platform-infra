@@ -1,0 +1,306 @@
+# ═══════════════════════════════════════════════════════════════════════════════
+# Jenkins Configuration as Code (JCasC) - Main Controller Configuration
+# ═══════════════════════════════════════════════════════════════════════════════
+# This file defines the ENTIRE Jenkins controller state declaratively.
+# No manual UI configuration needed. Controller can be rebuilt from scratch.
+# ═══════════════════════════════════════════════════════════════════════════════
+
+jenkins:
+  systemMessage: |
+    Jenkins CI/CD Platform - Managed by Platform Engineering
+    Configuration: https://gitlab.internal/platform/jenkins-platform-infra
+    Support: #platform-engineering (Slack)
+    DO NOT make manual changes - they will be overwritten by CasC.
+
+  # Controller should NEVER execute builds itself
+  numExecutors: 0
+  mode: EXCLUSIVE
+
+  # ─── SECURITY REALM (Authentication) ───────────────────────────────────────
+  securityRealm:
+    oic:  # OpenID Connect (Okta/Azure AD/Cognito)
+      clientId: "${OIDC_CLIENT_ID}"
+      clientSecret: "${OIDC_CLIENT_SECRET}"
+      authorizationServerUrl: "https://auth.corp.internal/authorize"
+      tokenServerUrl: "https://auth.corp.internal/oauth/token"
+      userInfoServerUrl: "https://auth.corp.internal/userinfo"
+      userNameField: "email"
+      fullNameFieldName: "name"
+      groupsFieldName: "groups"
+      scopes: "openid profile email groups"
+
+  # ─── AUTHORIZATION (Role-Based Access Control) ─────────────────────────────
+  authorizationStrategy:
+    roleBased:
+      roles:
+        global:
+          - name: "admin"
+            description: "Platform Engineering team"
+            permissions:
+              - "Overall/Administer"
+            entries:
+              - group: "platform-engineering"
+          - name: "readonly"
+            description: "All authenticated users can view"
+            permissions:
+              - "Overall/Read"
+              - "Job/Read"
+            entries:
+              - group: "authenticated"
+        # NOTE: Per-team item roles are defined in teams.yaml with hardcoded
+        # folder patterns (e.g. ^payroll/.*). There is no generic template role
+        # here because JCasC does not interpolate ${TEAM_FOLDER} in role patterns.
+        items: []
+
+  # ─── KUBERNETES CLOUD (Agent Provisioning) ─────────────────────────────────
+  clouds:
+    - kubernetes:
+        name: "eks-jenkins-agents"
+        serverUrl: "${EKS_API_SERVER_URL}"
+        serverCertificate: "${EKS_CA_CERT}"
+        namespace: "jenkins-agents"
+        jenkinsUrl: "http://jenkins-controller.jenkins-controllers.svc.cluster.local:8080"
+        jenkinsTunnel: "jenkins-controller-agent.jenkins-controllers.svc.cluster.local:50000"
+        containerCapStr: "100"
+        maxRequestsPerHostStr: "32"
+        retentionTimeout: 5
+        connectTimeout: 5
+        readTimeout: 15
+
+        templates:
+          # ─── DEFAULT AGENT (Spot) ──────────────────────────────────────────
+          - name: "default"
+            label: "docker linux"
+            nodeUsageMode: NORMAL
+            serviceAccount: "jenkins-agent-sa"
+            nodeSelector: "role=jenkins-agent,capacity-type=spot"
+            tolerations:
+              - key: "dedicated"
+                operator: "Equal"
+                value: "jenkins-agent"
+                effect: "NoSchedule"
+            containers:
+              - name: "jnlp"
+                image: "jenkins/inbound-agent:3206.vb_15dcf73f6a_9-3-jdk17"
+                resourceRequestCpu: "500m"
+                resourceRequestMemory: "1Gi"
+                resourceLimitCpu: "2"
+                resourceLimitMemory: "4Gi"
+                workingDir: "/home/jenkins/agent"
+            volumes:
+              - emptyDirVolume:
+                  mountPath: "/tmp"
+                  memory: false
+            podRetention: "never"
+            idleMinutes: 0
+            activeDeadlineSeconds: 3600  # 1hr max job time (kill zombie jobs)
+
+          # ─── DOCKER-IN-DOCKER AGENT (for building images) ──────────────────
+          - name: "dind"
+            label: "dind docker-build"
+            nodeUsageMode: EXCLUSIVE
+            serviceAccount: "jenkins-agent-sa"
+            nodeSelector: "role=jenkins-agent,capacity-type=spot"
+            tolerations:
+              - key: "dedicated"
+                operator: "Equal"
+                value: "jenkins-agent"
+                effect: "NoSchedule"
+            containers:
+              - name: "jnlp"
+                image: "jenkins/inbound-agent:3206.vb_15dcf73f6a_9-3-jdk17"
+                resourceRequestCpu: "500m"
+                resourceRequestMemory: "512Mi"
+                workingDir: "/home/jenkins/agent"
+              - name: "docker"
+                image: "docker:24.0-dind"
+                privileged: true
+                resourceRequestCpu: "1"
+                resourceRequestMemory: "2Gi"
+                resourceLimitCpu: "4"
+                resourceLimitMemory: "8Gi"
+                envVars:
+                  - envVar:
+                      key: "DOCKER_TLS_CERTDIR"
+                      value: ""
+            podRetention: "never"
+            idleMinutes: 0
+
+          # ─── CRITICAL BUILD AGENT (On-Demand, for release builds) ──────────
+          - name: "critical"
+            label: "release critical on-demand"
+            nodeUsageMode: EXCLUSIVE
+            serviceAccount: "jenkins-agent-sa"
+            nodeSelector: "role=jenkins-agent,capacity-type=on-demand,priority=critical"
+            tolerations:
+              - key: "dedicated"
+                operator: "Equal"
+                value: "jenkins-agent-critical"
+                effect: "NoSchedule"
+            containers:
+              - name: "jnlp"
+                image: "jenkins/inbound-agent:3206.vb_15dcf73f6a_9-3-jdk17"
+                resourceRequestCpu: "2"
+                resourceRequestMemory: "4Gi"
+                resourceLimitCpu: "4"
+                resourceLimitMemory: "8Gi"
+                workingDir: "/home/jenkins/agent"
+            podRetention: "never"
+            idleMinutes: 5  # Keep warm for back-to-back release stages
+
+          # ─── LARGE AGENT (for EDA/HPC-style long-running jobs) ─────────────
+          - name: "large"
+            label: "large hpc eda"
+            nodeUsageMode: EXCLUSIVE
+            serviceAccount: "jenkins-agent-sa"
+            nodeSelector: "role=jenkins-agent,capacity-type=spot,topology.kubernetes.io/zone=us-east-1a"
+            tolerations:
+              - key: "dedicated"
+                operator: "Equal"
+                value: "jenkins-agent"
+                effect: "NoSchedule"
+            containers:
+              - name: "jnlp"
+                image: "jenkins/inbound-agent:3206.vb_15dcf73f6a_9-3-jdk17"
+                resourceRequestCpu: "8"
+                resourceRequestMemory: "32Gi"
+                resourceLimitCpu: "16"
+                resourceLimitMemory: "64Gi"
+                workingDir: "/home/jenkins/agent"
+            volumes:
+              - persistentVolumeClaim:
+                  claimName: "jenkins-eda-workspace-pvc"
+                  mountPath: "/workspace"
+                  readOnly: false
+            podRetention: "never"
+            idleMinutes: 0
+            activeDeadlineSeconds: 28800  # 8hr max for long-running EDA jobs
+
+  # ─── GLOBAL PROPERTIES ─────────────────────────────────────────────────────
+  globalNodeProperties:
+    - envVars:
+        env:
+          - key: "AWS_REGION"
+            value: "us-east-1"
+          - key: "ARTIFACTORY_URL"
+            value: "https://artifactory.corp.internal"
+          - key: "ECR_REGISTRY"
+            value: "${AWS_ACCOUNT_ID}.dkr.ecr.us-east-1.amazonaws.com"
+
+# ─── CREDENTIALS ──────────────────────────────────────────────────────────────
+credentials:
+  system:
+    domainCredentials:
+      - credentials:
+          # AWS credentials via IRSA (no static keys)
+          - aws:
+              id: "aws-credentials"
+              description: "AWS credentials via IRSA"
+              credentialsScope: GLOBAL
+          # GitLab API token for pipeline status + webhooks
+          - string:
+              id: "gitlab-api-token"
+              description: "GitLab API Token"
+              secret: "${GITLAB_API_TOKEN}"
+              scope: GLOBAL
+          # Artifactory credentials
+          - usernamePassword:
+              id: "artifactory-credentials"
+              description: "Artifactory publish credentials"
+              username: "${ARTIFACTORY_USER}"
+              password: "${ARTIFACTORY_PASSWORD}"
+              scope: GLOBAL
+          # SonarQube token for quality gates
+          - string:
+              id: "sonarqube-token"
+              description: "SonarQube analysis token"
+              secret: "${SONARQUBE_TOKEN}"
+              scope: GLOBAL
+
+# ─── UNCLASSIFIED (Global Tool Config, Libraries, etc.) ──────────────────────
+unclassified:
+  # ─── SHARED PIPELINE LIBRARIES ─────────────────────────────────────────────
+  globalLibraries:
+    libraries:
+      - name: "jenkins-shared-library"
+        defaultVersion: "main"
+        implicit: false
+        allowVersionOverride: true
+        retriever:
+          modernSCM:
+            scm:
+              git:
+                remote: "https://gitlab.internal/platform/jenkins-shared-library.git"
+                credentialsId: "gitlab-api-token"
+
+  # ─── LOCATION CONFIGURATION ────────────────────────────────────────────────
+  location:
+    url: "https://jenkins.corp.internal"
+    adminAddress: "platform-engineering@corp.internal"
+
+  # ─── GLOBAL PIPELINE SETTINGS ──────────────────────────────────────────────
+  pipeline-model-definition:
+    dockerLabel: "docker"
+
+  # ─── AUDIT TRAIL ───────────────────────────────────────────────────────────
+  audit-trail:
+    logBuildCause: true
+    pattern: ".*/(?:configSubmit|doDelete|postBuildResult|enable|disable|cancelQueue|stop|toggleLogKeep|doWipeOutWorkspace|createItem|createView|toggleOffline|cancelQuietDown|quietDown|restart|exit|safeExit).*"
+
+  # ─── PROMETHEUS METRICS ────────────────────────────────────────────────────
+  prometheusConfiguration:
+    collectingMetricsPeriodInSeconds: 15
+    countSuccessfulBuilds: true
+    countFailedBuilds: true
+    countAbortedBuilds: true
+    countUnstableBuilds: true
+    fetchTestResults: true
+    jobAttributeName: "jenkins_job"
+    useAuthenticatedEndpoint: true
+    defaultNamespace: "jenkins"
+
+  # ─── GITEA/GITLAB BRANCH SOURCE ────────────────────────────────────────────
+  gitLabConnectionConfig:
+    connections:
+      - name: "gitlab-internal"
+        url: "https://gitlab.internal"
+        apiTokenId: "gitlab-api-token"
+        clientBuilderId: "autodetect"
+
+# ─── TOOL INSTALLATIONS ──────────────────────────────────────────────────────
+tool:
+  jdk:
+    installations:
+      - name: "jdk17"
+        properties:
+          - installSource:
+              installers:
+                - zip:
+                    # Temurin 17.0.9+9 - macOS/Linux x64
+                    # Source: https://github.com/adoptium/temurin17-binaries/releases/tag/jdk-17.0.9%2B9
+                    # Update URL when bumping versions
+                    url: "https://github.com/adoptium/temurin17-binaries/releases/download/jdk-17.0.9%2B9/OpenJDK17U-jdk_x64_linux_hotspot_17.0.9_9.tar.gz"
+                    subdir: "jdk-17.0.9+9"
+                    label: "linux"
+      - name: "jdk11"
+        properties:
+          - installSource:
+              installers:
+                - zip:
+                    # Temurin 11.0.21+9
+                    # Source: https://github.com/adoptium/temurin11-binaries/releases/tag/jdk-11.0.21%2B9
+                    url: "https://github.com/adoptium/temurin11-binaries/releases/download/jdk-11.0.21%2B9/OpenJDK11U-jdk_x64_linux_hotspot_11.0.21_9.tar.gz"
+                    subdir: "jdk-11.0.21+9"
+                    label: "linux"
+  maven:
+    installations:
+      - name: "maven-3.9"
+        properties:
+          - installSource:
+              installers:
+                - maven:
+                    id: "3.9.6"
+  git:
+    installations:
+      - name: "Default"
+        home: "/usr/bin/git"

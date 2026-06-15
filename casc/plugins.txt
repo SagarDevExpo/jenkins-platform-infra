@@ -1,0 +1,63 @@
+# ═══════════════════════════════════════════════════════════════════════════════
+# Jenkins Plugin List - Pinned Versions
+# ═══════════════════════════════════════════════════════════════════════════════
+# Format: plugin-id:version
+# Managed via: scripts/update_plugins.sh (auto-resolves dependencies)
+# ═══════════════════════════════════════════════════════════════════════════════
+
+# ─── CORE PIPELINE ───────────────────────────────────────────────────────────
+workflow-aggregator:596.v8c21c963d92d
+pipeline-model-definition:2.2198.v41dd8ef6dd56
+pipeline-stage-view:2.34
+
+# ─── CONFIGURATION AS CODE ───────────────────────────────────────────────────
+configuration-as-code:1810.v9b_c30a_249a_4c
+job-dsl:1.87
+
+# ─── KUBERNETES (Agent Provisioning) ─────────────────────────────────────────
+kubernetes:4246.v5a_12b_1fe120e
+kubernetes-credentials-provider:1.262.v2670ef7ea_0c5
+
+# ─── GIT / SOURCE CONTROL ───────────────────────────────────────────────────
+git:5.2.2
+gitlab-plugin:1.8.1
+gitlab-branch-source:684.vea_fa_7c1e2571
+
+# ─── SECURITY & AUTH ─────────────────────────────────────────────────────────
+oic-auth:4.287.vd5a_dc8e5e0b_0
+role-strategy:689.v731678c3e0eb_
+audit-trail:361.v82cde86c784e
+credentials-binding:677.vdc9d38cb_254d
+
+# ─── BUILD TOOLS ─────────────────────────────────────────────────────────────
+maven-plugin:3.23
+gradle:2.11
+docker-workflow:572.v950f58993843
+docker-commons:439.va_3cb_0a_6a_fb_29
+
+# ─── QUALITY & TESTING ───────────────────────────────────────────────────────
+sonar:2.17.2
+junit:1265.v65b_14fa_f12f0
+jacoco:3.3.6
+warnings-ng:11.0.0
+
+# ─── ARTIFACT MANAGEMENT ─────────────────────────────────────────────────────
+artifactory:4.0.3
+s3:0.11.7
+
+# ─── OBSERVABILITY ───────────────────────────────────────────────────────────
+prometheus:773.v3b_62d8178eec
+opentelemetry:2.1.0
+metrics:4.2.21.v2
+
+# ─── NOTIFICATIONS ───────────────────────────────────────────────────────────
+slack:684.v833089650554
+email-ext:2.105
+
+# ─── UTILITY ─────────────────────────────────────────────────────────────────
+timestamper:1.27
+ansicolor:1.0.4
+rebuild:332.va_1ee476d8f6d
+throttle-concurrents:2.14
+lockable-resources:1273.vc5e3a_4e88467
+pipeline-utility-steps:2.17.0

@@ -1,0 +1,254 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >
+  CodePipeline for Jenkins Platform Infrastructure.
+  Triggered by GitLab CI pushing artifacts to S3.
+  Deploys CloudFormation stacks in sequence: PreStacks → EKS → NodeGroups → ALB.
+
+Parameters:
+  ArtifactBucket:
+    Type: AWS::SSM::Parameter::Value<String>
+    Default: /devOps/tooling/artifact-bucket/name
+  CodePipelineRoleArn:
+    Type: String
+    Default: '{{resolve:ssm:/platform/jenkins/codepipeline-role-arn}}'
+  CodeBuildRoleArn:
+    Type: String
+    Default: '{{resolve:ssm:/platform/jenkins/codebuild-role-arn}}'
+  CFNRoleArn:
+    Type: String
+    Default: '{{resolve:ssm:/platform/jenkins/cfn-role-arn}}'
+
+Resources:
+  # ─── CODEBUILD PROJECT (validate + package) ────────────────────────────────
+  ValidateProject:
+    Type: AWS::CodeBuild::Project
+    Properties:
+      Name: jenkins-platform-validate
+      ServiceRole: !Ref CodeBuildRoleArn
+      Source:
+        Type: CODEPIPELINE
+        BuildSpec: buildspec.yml
+      Environment:
+        ComputeType: BUILD_GENERAL1_SMALL
+        Image: aws/codebuild/amazonlinux2-x86_64-standard:5.0
+        Type: LINUX_CONTAINER
+        EnvironmentVariables:
+          - Name: STACKNAME
+            Value: jenkins-platform
+          - Name: EKS_CLUSTER_NAME
+            Value: jenkins-cicd-cluster
+      Artifacts:
+        Type: CODEPIPELINE
+      TimeoutInMinutes: 15
+
+  # ─── CODEPIPELINE ─────────────────────────────────────────────────────────
+  InfraPipeline:
+    Type: AWS::CodePipeline::Pipeline
+    Properties:
+      Name: jenkins-platform-infra-pipeline
+      RoleArn: !Ref CodePipelineRoleArn
+      ArtifactStore:
+        Type: S3
+        Location: !Ref ArtifactBucket
+      Stages:
+        # ─── SOURCE ──────────────────────────────────────────────────────────
+        - Name: Source
+          Actions:
+            - Name: S3Source
+              ActionTypeId:
+                Category: Source
+                Owner: AWS
+                Provider: S3
+                Version: '1'
+              Configuration:
+                S3Bucket: !Ref ArtifactBucket
+                S3ObjectKey: jenkins-platform/jenkins-platform/package.zip
+                PollForSourceChanges: true
+              OutputArtifacts:
+                - Name: SourceArtifact
+              RunOrder: 1
+
+        # ─── VALIDATE ────────────────────────────────────────────────────────
+        - Name: Validate
+          Actions:
+            - Name: ValidateTemplates
+              ActionTypeId:
+                Category: Build
+                Owner: AWS
+                Provider: CodeBuild
+                Version: '1'
+              Configuration:
+                ProjectName: !Ref ValidateProject
+              InputArtifacts:
+                - Name: SourceArtifact
+              OutputArtifacts:
+                - Name: ValidatedArtifact
+              RunOrder: 1
+
+        # ─── PRE-STACKS (IAM, KMS) ──────────────────────────────────────────
+        - Name: PreStacks
+          Actions:
+            - Name: IAMRoles
+              ActionTypeId:
+                Category: Deploy
+                Owner: AWS
+                Provider: CloudFormation
+                Version: '1'
+              Configuration:
+                ActionMode: CREATE_UPDATE
+                StackName: jenkins-platform-iam-roles
+                TemplatePath: ValidatedArtifact::prestacks.d/IAMRoles.yaml
+                RoleArn: !Ref CFNRoleArn
+                Capabilities: CAPABILITY_NAMED_IAM
+              InputArtifacts:
+                - Name: ValidatedArtifact
+              RunOrder: 1
+
+        # ─── EKS CLUSTER ────────────────────────────────────────────────────
+        - Name: EKSCluster
+          Actions:
+            - Name: DeployEKS
+              ActionTypeId:
+                Category: Deploy
+                Owner: AWS
+                Provider: CloudFormation
+                Version: '1'
+              Configuration:
+                ActionMode: CREATE_UPDATE
+                StackName: jenkins-platform-eks-cluster
+                TemplatePath: ValidatedArtifact::stacks.d/EKSCluster.yaml
+                RoleArn: !Ref CFNRoleArn
+                Capabilities: CAPABILITY_NAMED_IAM
+                ParameterOverrides: |
+                  {
+                    "Environment": "prod",
+                    "ClusterName": "jenkins-cicd-cluster"
+                  }
+              InputArtifacts:
+                - Name: ValidatedArtifact
+              RunOrder: 1
+
+        # ─── NODE GROUPS ─────────────────────────────────────────────────────
+        - Name: NodeGroups
+          Actions:
+            - Name: ControllerNodes
+              ActionTypeId:
+                Category: Deploy
+                Owner: AWS
+                Provider: CloudFormation
+                Version: '1'
+              Configuration:
+                ActionMode: CREATE_UPDATE
+                StackName: jenkins-platform-nodegroup-controllers
+                TemplatePath: ValidatedArtifact::stacks.d/NodeGroupControllers.yaml
+                RoleArn: !Ref CFNRoleArn
+                Capabilities: CAPABILITY_NAMED_IAM
+              InputArtifacts:
+                - Name: ValidatedArtifact
+              RunOrder: 1
+            - Name: AgentNodesSpot
+              ActionTypeId:
+                Category: Deploy
+                Owner: AWS
+                Provider: CloudFormation
+                Version: '1'
+              Configuration:
+                ActionMode: CREATE_UPDATE
+                StackName: jenkins-platform-nodegroup-agents-spot
+                TemplatePath: ValidatedArtifact::stacks.d/NodeGroupAgentsSpot.yaml
+                RoleArn: !Ref CFNRoleArn
+                Capabilities: CAPABILITY_NAMED_IAM
+              InputArtifacts:
+                - Name: ValidatedArtifact
+              RunOrder: 1
+
+        # ─── ALB + DNS ───────────────────────────────────────────────────────
+        - Name: Networking
+          Actions:
+            - Name: ALB
+              ActionTypeId:
+                Category: Deploy
+                Owner: AWS
+                Provider: CloudFormation
+                Version: '1'
+              Configuration:
+                ActionMode: CREATE_UPDATE
+                StackName: jenkins-platform-alb
+                TemplatePath: ValidatedArtifact::stacks.d/JenkinsALB.yaml
+                RoleArn: !Ref CFNRoleArn
+                Capabilities: CAPABILITY_NAMED_IAM
+              InputArtifacts:
+                - Name: ValidatedArtifact
+              RunOrder: 1
+
+        # ─── APPROVAL GATE ──────────────────────────────────────────────────
+        - Name: Approval
+          Actions:
+            - Name: ManualApproval
+              ActionTypeId:
+                Category: Approval
+                Owner: AWS
+                Provider: Manual
+                Version: '1'
+              Configuration:
+                CustomData: "Review Jenkins platform infrastructure changes before Helm deployment"
+                NotificationArn: '{{resolve:ssm:/platform/jenkins/sns-topic-arn}}'
+              RunOrder: 1
+
+        # ─── DEPLOY JENKINS (Helm) ──────────────────────────────────────────
+        - Name: DeployJenkins
+          Actions:
+            - Name: HelmDeploy
+              ActionTypeId:
+                Category: Build
+                Owner: AWS
+                Provider: CodeBuild
+                Version: '1'
+              Configuration:
+                ProjectName: !Ref HelmDeployProject
+              InputArtifacts:
+                - Name: ValidatedArtifact
+              RunOrder: 1
+
+  # ─── CODEBUILD: HELM DEPLOY ───────────────────────────────────────────────
+  HelmDeployProject:
+    Type: AWS::CodeBuild::Project
+    Properties:
+      Name: jenkins-platform-helm-deploy
+      ServiceRole: !Ref CodeBuildRoleArn
+      Source:
+        Type: CODEPIPELINE
+        BuildSpec: |
+          version: 0.2
+          phases:
+            install:
+              commands:
+                - curl -fsSL https://get.helm.sh/helm-v3.14.0-linux-amd64.tar.gz | tar xz
+                - mv linux-amd64/helm /usr/local/bin/
+                - curl -LO https://dl.k8s.io/release/v1.29.0/bin/linux/amd64/kubectl
+                - chmod +x kubectl && mv kubectl /usr/local/bin/
+            pre_build:
+              commands:
+                - aws eks update-kubeconfig --name jenkins-cicd-cluster --region us-east-1
+                - helm repo add jenkinsci https://charts.jenkins.io && helm repo update
+            build:
+              commands:
+                - |
+                  helm upgrade --install jenkins-platform helm/jenkins-controller/ \
+                    --namespace jenkins-controllers --create-namespace \
+                    --values helm/jenkins-controller/values.yaml \
+                    --wait --timeout 10m
+                - kubectl apply -f helm/jenkins-agents/  # Karpenter provisioners
+      Environment:
+        ComputeType: BUILD_GENERAL1_SMALL
+        Image: aws/codebuild/amazonlinux2-x86_64-standard:5.0
+        Type: LINUX_CONTAINER
+      Artifacts:
+        Type: CODEPIPELINE
+      TimeoutInMinutes: 20
+
+Outputs:
+  PipelineUrl:
+    Value: !Sub 'https://${AWS::Region}.console.aws.amazon.com/codesuite/codepipeline/pipelines/${InfraPipeline}/view'
+    Export:
+      Name: jenkins-platform:pipeline-url

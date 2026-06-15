@@ -1,0 +1,162 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >
+  Jenkins Agent Node Group - Spot instances for cost-efficient builds.
+  Diversified instance allocation to minimize Spot interruption impact.
+  Agents are ephemeral - interrupted agents simply re-queue the job.
+
+Parameters:
+  Environment:
+    Type: String
+    AllowedValues: [dev, staging, prod]
+    Default: prod
+  ClusterName:
+    Type: String
+    Default: jenkins-cicd-cluster
+  NodeGroupName:
+    Type: String
+    Default: jenkins-agents-spot
+  # Diversified: 5+ instance types across families to reduce interruption risk
+  InstanceTypes:
+    Type: CommaDelimitedList
+    Default: "c6i.2xlarge,c5.2xlarge,c6a.2xlarge,m6i.2xlarge,m5.2xlarge,r6i.xlarge"
+  DesiredSize:
+    Type: Number
+    Default: 3
+  MinSize:
+    Type: Number
+    Default: 0  # Scale to zero when no builds
+  MaxSize:
+    Type: Number
+    Default: 50  # Burst capacity for peak CI load
+  PrivateSubnet1:
+    Type: AWS::SSM::Parameter::Value<String>
+    Default: /network/private-subnet-1/id
+  PrivateSubnet2:
+    Type: AWS::SSM::Parameter::Value<String>
+    Default: /network/private-subnet-2/id
+  PrivateSubnet3:
+    Type: AWS::SSM::Parameter::Value<String>
+    Default: /network/private-subnet-3/id
+
+Resources:
+  # ─── NODE IAM ROLE ────────────────────────────────────────────────────────
+  AgentNodeRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub '${ClusterName}-${NodeGroupName}-node-role'
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: ec2.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/AmazonEKSWorkerNodePolicy
+        - arn:aws:iam::aws:policy/AmazonEKS_CNI_Policy
+        - arn:aws:iam::aws:policy/AmazonEC2ContainerRegistryReadOnly
+        - arn:aws:iam::aws:policy/AmazonSSMManagedInstanceCore
+      Policies:
+        - PolicyName: AgentS3ArtifactAccess
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - s3:GetObject
+                  - s3:PutObject
+                  - s3:ListBucket
+                Resource:
+                  - !Sub 'arn:aws:s3:::jenkins-artifacts-${AWS::AccountId}/*'
+                  - !Sub 'arn:aws:s3:::jenkins-artifacts-${AWS::AccountId}'
+        - PolicyName: AgentECRPush
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - ecr:GetAuthorizationToken
+                  - ecr:BatchCheckLayerAvailability
+                  - ecr:PutImage
+                  - ecr:InitiateLayerUpload
+                  - ecr:UploadLayerPart
+                  - ecr:CompleteLayerUpload
+                Resource: '*'
+
+  # ─── SPOT AGENT NODE GROUP ────────────────────────────────────────────────
+  AgentSpotNodeGroup:
+    Type: AWS::EKS::Nodegroup
+    Properties:
+      ClusterName: !Ref ClusterName
+      NodegroupName: !Ref NodeGroupName
+      NodeRole: !GetAtt AgentNodeRole.Arn
+      Subnets:
+        - !Ref PrivateSubnet1
+        - !Ref PrivateSubnet2
+        - !Ref PrivateSubnet3
+      InstanceTypes: !Ref InstanceTypes
+      CapacityType: SPOT  # 70% cost savings vs On-Demand
+      ScalingConfig:
+        DesiredSize: !Ref DesiredSize
+        MinSize: !Ref MinSize
+        MaxSize: !Ref MaxSize
+      Labels:
+        role: jenkins-agent
+        capacity-type: spot
+        platform: jenkins-cicd
+      Taints:
+        - Key: dedicated
+          Value: jenkins-agent
+          Effect: NO_SCHEDULE
+      UpdateConfig:
+        MaxUnavailable: 5  # Aggressive updates OK for ephemeral agents
+      Tags:
+        Platform: jenkins-cicd
+        Component: agent-spot
+        Environment: !Ref Environment
+
+  # ─── ON-DEMAND FALLBACK NODE GROUP (for critical/release builds) ──────────
+  AgentOnDemandNodeGroup:
+    Type: AWS::EKS::Nodegroup
+    Properties:
+      ClusterName: !Ref ClusterName
+      NodegroupName: !Sub '${NodeGroupName}-ondemand-fallback'
+      NodeRole: !GetAtt AgentNodeRole.Arn
+      Subnets:
+        - !Ref PrivateSubnet1
+        - !Ref PrivateSubnet2
+      InstanceTypes:
+        - c6i.2xlarge
+        - m6i.2xlarge
+      CapacityType: ON_DEMAND
+      ScalingConfig:
+        DesiredSize: 1
+        MinSize: 0
+        MaxSize: 10
+      Labels:
+        role: jenkins-agent
+        capacity-type: on-demand
+        priority: critical
+        platform: jenkins-cicd
+      Taints:
+        - Key: dedicated
+          Value: jenkins-agent-critical
+          Effect: NO_SCHEDULE
+      Tags:
+        Platform: jenkins-cicd
+        Component: agent-ondemand
+        Environment: !Ref Environment
+
+Outputs:
+  SpotNodeGroupArn:
+    Value: !GetAtt AgentSpotNodeGroup.Arn
+    Export:
+      Name: !Sub 'jenkins-platform:${Environment}:agent-spot-nodegroup-arn'
+  OnDemandNodeGroupArn:
+    Value: !GetAtt AgentOnDemandNodeGroup.Arn
+    Export:
+      Name: !Sub 'jenkins-platform:${Environment}:agent-ondemand-nodegroup-arn'
+  AgentNodeRoleArn:
+    Value: !GetAtt AgentNodeRole.Arn
+    Export:
+      Name: !Sub 'jenkins-platform:${Environment}:agent-node-role-arn'

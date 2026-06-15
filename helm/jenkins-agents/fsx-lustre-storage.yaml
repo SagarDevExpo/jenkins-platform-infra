@@ -1,0 +1,65 @@
+# ═══════════════════════════════════════════════════════════════════════════════
+# Kubernetes Storage Manifests for EDA/HPC Jenkins Agent Workspaces on FSx Lustre
+# ═══════════════════════════════════════════════════════════════════════════════
+# Jenkins controller state stays on EFS. This filesystem is mounted only into
+# heavy EDA/HPC agents at /workspace for high-throughput parallel file access.
+#
+# Flow:
+#   FSx for Lustre filesystem → static PV → PVC in jenkins-agents namespace
+#   → Jenkins Kubernetes agent template mounts PVC at /workspace.
+# ═══════════════════════════════════════════════════════════════════════════════
+
+---
+apiVersion: storage.k8s.io/v1
+kind: StorageClass
+metadata:
+  name: fsx-lustre-sc
+  labels:
+    platform: jenkins-cicd
+    workload: eda-hpc
+provisioner: fsx.csi.aws.com
+reclaimPolicy: Retain
+volumeBindingMode: Immediate
+
+---
+apiVersion: v1
+kind: PersistentVolume
+metadata:
+  name: jenkins-eda-workspace-pv
+  labels:
+    platform: jenkins-cicd
+    workload: eda-hpc
+spec:
+  capacity:
+    storage: 1200Gi
+  volumeMode: Filesystem
+  accessModes:
+    - ReadWriteMany
+  persistentVolumeReclaimPolicy: Retain
+  storageClassName: fsx-lustre-sc
+  mountOptions:
+    - flock
+  csi:
+    driver: fsx.csi.aws.com
+    volumeHandle: "${FSX_LUSTRE_FILESYSTEM_ID}"
+    volumeAttributes:
+      dnsname: "${FSX_LUSTRE_DNS_NAME}"
+      mountname: "${FSX_LUSTRE_MOUNT_NAME}"
+
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: jenkins-eda-workspace-pvc
+  namespace: jenkins-agents
+  labels:
+    platform: jenkins-cicd
+    workload: eda-hpc
+spec:
+  accessModes:
+    - ReadWriteMany
+  storageClassName: fsx-lustre-sc
+  resources:
+    requests:
+      storage: 1200Gi
+  volumeName: jenkins-eda-workspace-pv

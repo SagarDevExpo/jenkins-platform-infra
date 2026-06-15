@@ -1,0 +1,120 @@
+# ═══════════════════════════════════════════════════════════════════════════════
+# Jenkins CasC - Team-Specific Overrides
+# ═══════════════════════════════════════════════════════════════════════════════
+# This file is dynamically generated from config/teams/*.json during deployment.
+# Each team gets their own folder, credentials, and RBAC scope.
+# ═══════════════════════════════════════════════════════════════════════════════
+
+jenkins:
+  authorizationStrategy:
+    roleBased:
+      roles:
+        items:
+          # Payroll team access
+          - name: "team-payroll-developer"
+            description: "Payroll team developers"
+            permissions:
+              - "Job/Build"
+              - "Job/Cancel"
+              - "Job/Configure"
+              - "Job/Read"
+              - "Job/Workspace"
+              - "Run/Replay"
+            pattern: "^payroll/.*"
+            entries:
+              - group: "team-payroll"
+
+          # Data Engineering team access
+          - name: "team-data-eng-developer"
+            description: "Data Engineering team developers"
+            permissions:
+              - "Job/Build"
+              - "Job/Cancel"
+              - "Job/Configure"
+              - "Job/Read"
+              - "Job/Workspace"
+              - "Run/Replay"
+            pattern: "^data-engineering/.*"
+            entries:
+              - group: "team-data-eng"
+
+          # SRE team - broader access for incident response
+          - name: "team-sre-operator"
+            description: "SRE team - can restart/abort any job"
+            permissions:
+              - "Job/Build"
+              - "Job/Cancel"
+              - "Job/Read"
+              - "Run/Delete"
+              - "Run/Replay"
+            pattern: ".*"
+            entries:
+              - group: "team-sre"
+
+# ─── TEAM-SPECIFIC CREDENTIALS ───────────────────────────────────────────────
+credentials:
+  system:
+    domainCredentials:
+      - domain:
+          name: "payroll"
+          description: "Payroll team credentials"
+        credentials:
+          - usernamePassword:
+              id: "payroll-db-creds"
+              description: "Payroll database credentials"
+              username: "${PAYROLL_DB_USER}"
+              password: "${PAYROLL_DB_PASS}"
+              scope: SYSTEM
+          - string:
+              id: "payroll-api-key"
+              description: "Payroll external API key"
+              secret: "${PAYROLL_API_KEY}"
+              scope: SYSTEM
+      - domain:
+          name: "data-engineering"
+          description: "Data Engineering team credentials"
+        credentials:
+          - string:
+              id: "data-eng-snowflake-token"
+              description: "Snowflake access token"
+              secret: "${DATA_ENG_SNOWFLAKE_TOKEN}"
+              scope: SYSTEM
+
+# ─── TEAM FOLDER STRUCTURE (created by seed jobs) ────────────────────────────
+jobs:
+  - script: |
+      folder('payroll') {
+        displayName('Payroll Services')
+        description('Managed by jenkins-platform-infra - DO NOT modify manually')
+        properties {
+          folderLibraries {
+            libraries {
+              libraryConfiguration {
+                name('jenkins-shared-library')
+                defaultVersion('v2.1')
+                implicit(true)
+                retriever {
+                  modernSCM {
+                    scm {
+                      git {
+                        remote('https://gitlab.internal/platform/jenkins-shared-library.git')
+                        credentialsId('gitlab-api-token')
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+
+      folder('data-engineering') {
+        displayName('Data Engineering')
+        description('Managed by jenkins-platform-infra - DO NOT modify manually')
+      }
+
+      folder('sre') {
+        displayName('SRE / Platform')
+        description('Platform team operational jobs')
+      }

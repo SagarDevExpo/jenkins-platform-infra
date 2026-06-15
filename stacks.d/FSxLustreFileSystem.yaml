@@ -1,0 +1,175 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >
+  Amazon FSx for Lustre workspace for Jenkins EDA/HPC agents.
+  EFS remains the durable Jenkins controller home; Lustre is mounted only by
+  heavy build agents that need high-throughput parallel filesystem performance.
+
+Parameters:
+  Environment:
+    Type: String
+    AllowedValues: [dev, staging, prod]
+    Default: prod
+  VpcId:
+    Type: AWS::SSM::Parameter::Value<String>
+    Default: /network/vpc/id
+  VpcCidr:
+    Type: String
+    Default: "10.0.0.0/16"
+    Description: VPC CIDR for Lustre client ingress rules
+  PrivateSubnet1:
+    Type: AWS::SSM::Parameter::Value<String>
+    Default: /network/private-subnet-1/id
+  ClusterSecurityGroupId:
+    Type: String
+    Description: EKS cluster security group (from EKSCluster stack output)
+  StorageCapacityGiB:
+    Type: Number
+    Default: 1200
+    Description: FSx for Lustre capacity in GiB. Persistent Lustre starts at 1200 GiB.
+  PerUnitStorageThroughput:
+    Type: Number
+    Default: 250
+    AllowedValues: [125, 250, 500, 1000]
+    Description: MB/s per TiB for Persistent_2 Lustre.
+
+Resources:
+  # ─── FSX SECURITY GROUP ───────────────────────────────────────────────────
+  # Lustre clients use TCP 988 and 1018-1023.
+  FSxLustreSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: "Amazon FSx for Lustre SG - Jenkins EDA/HPC workspace"
+      VpcId: !Ref VpcId
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 988
+          ToPort: 988
+          CidrIp: !Ref VpcCidr
+          Description: "Lustre from VPC clients"
+        - IpProtocol: tcp
+          FromPort: 1018
+          ToPort: 1023
+          CidrIp: !Ref VpcCidr
+          Description: "Lustre client data channels from VPC"
+        - IpProtocol: tcp
+          FromPort: 988
+          ToPort: 988
+          SourceSecurityGroupId: !Ref ClusterSecurityGroupId
+          Description: "Lustre from EKS cluster SG"
+        - IpProtocol: tcp
+          FromPort: 1018
+          ToPort: 1023
+          SourceSecurityGroupId: !Ref ClusterSecurityGroupId
+          Description: "Lustre data channels from EKS cluster SG"
+      Tags:
+        - Key: Name
+          Value: jenkins-fsx-lustre-sg
+        - Key: Platform
+          Value: jenkins-cicd
+
+  # ─── KMS KEY FOR FSX ENCRYPTION ───────────────────────────────────────────
+  FSxLustreEncryptionKey:
+    Type: AWS::KMS::Key
+    Properties:
+      Description: "Encryption key for Jenkins FSx for Lustre workspace"
+      EnableKeyRotation: true
+      KeyPolicy:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: AllowRootAccount
+            Effect: Allow
+            Principal:
+              AWS: !Sub 'arn:aws:iam::${AWS::AccountId}:root'
+            Action: 'kms:*'
+            Resource: '*'
+          - Sid: AllowFSxService
+            Effect: Allow
+            Principal:
+              Service: fsx.amazonaws.com
+            Action:
+              - kms:Encrypt
+              - kms:Decrypt
+              - kms:GenerateDataKey*
+              - kms:DescribeKey
+            Resource: '*'
+
+  FSxLustreEncryptionKeyAlias:
+    Type: AWS::KMS::Alias
+    Properties:
+      AliasName: !Sub 'alias/jenkins-fsx-lustre-${Environment}'
+      TargetKeyId: !Ref FSxLustreEncryptionKey
+
+  # ─── FSX FOR LUSTRE FILE SYSTEM ───────────────────────────────────────────
+  # Persistent_2 is used for durable EDA/HPC workspace performance. FSx for
+  # Lustre is an AZ-local high-performance filesystem, so run HPC agents in
+  # the same AZ/subnet for best latency and to avoid cross-AZ data transfer.
+  JenkinsFSxLustreFileSystem:
+    Type: AWS::FSx::FileSystem
+    Properties:
+      FileSystemType: LUSTRE
+      StorageCapacity: !Ref StorageCapacityGiB
+      StorageType: SSD
+      SubnetIds:
+        - !Ref PrivateSubnet1
+      SecurityGroupIds:
+        - !Ref FSxLustreSecurityGroup
+      KmsKeyId: !Ref FSxLustreEncryptionKey
+      LustreConfiguration:
+        DeploymentType: PERSISTENT_2
+        PerUnitStorageThroughput: !Ref PerUnitStorageThroughput
+        DataCompressionType: LZ4
+        AutomaticBackupRetentionDays: 7
+        CopyTagsToBackups: true
+        WeeklyMaintenanceStartTime: "7:09:00"
+      Tags:
+        - Key: Name
+          Value: !Sub 'jenkins-fsx-lustre-workspace-${Environment}'
+        - Key: Platform
+          Value: jenkins-cicd
+        - Key: Workload
+          Value: eda-hpc-workspace
+        - Key: Environment
+          Value: !Ref Environment
+
+  # ─── SSM PARAMETERS (consumed by Kubernetes manifests) ────────────────────
+  FSxFileSystemIdParam:
+    Type: AWS::SSM::Parameter
+    Properties:
+      Name: /platform/jenkins/fsx-lustre-filesystem-id
+      Type: String
+      Value: !Ref JenkinsFSxLustreFileSystem
+      Description: "FSx for Lustre File System ID for Jenkins EDA/HPC workspace"
+
+  FSxDnsNameParam:
+    Type: AWS::SSM::Parameter
+    Properties:
+      Name: /platform/jenkins/fsx-lustre-dns-name
+      Type: String
+      Value: !GetAtt JenkinsFSxLustreFileSystem.DNSName
+      Description: "FSx for Lustre DNS name for Jenkins EDA/HPC workspace"
+
+  FSxMountNameParam:
+    Type: AWS::SSM::Parameter
+    Properties:
+      Name: /platform/jenkins/fsx-lustre-mount-name
+      Type: String
+      Value: !GetAtt JenkinsFSxLustreFileSystem.LustreMountName
+      Description: "FSx for Lustre mount name for Jenkins EDA/HPC workspace"
+
+Outputs:
+  FileSystemId:
+    Value: !Ref JenkinsFSxLustreFileSystem
+    Export:
+      Name: !Sub 'jenkins-platform:${Environment}:fsx-lustre-filesystem-id'
+  DNSName:
+    Value: !GetAtt JenkinsFSxLustreFileSystem.DNSName
+    Export:
+      Name: !Sub 'jenkins-platform:${Environment}:fsx-lustre-dns-name'
+  LustreMountName:
+    Value: !GetAtt JenkinsFSxLustreFileSystem.LustreMountName
+    Export:
+      Name: !Sub 'jenkins-platform:${Environment}:fsx-lustre-mount-name'
+  SecurityGroupId:
+    Value: !Ref FSxLustreSecurityGroup
+    Export:
+      Name: !Sub 'jenkins-platform:${Environment}:fsx-lustre-sg-id'

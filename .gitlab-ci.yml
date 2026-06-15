@@ -1,0 +1,117 @@
+include:
+  - project: 'platform/ci-templates'
+    ref: main
+    file: '/template-versioning.yml'
+
+variables:
+  AWS_REGION: "us-east-1"
+  PUBLISH_TO_S3: "true"
+  STACKNAME: "jenkins-platform"
+  EKS_CLUSTER_NAME: "jenkins-cicd-cluster"
+
+stages:
+  - validate
+  - package
+  - deploy-infra
+  - deploy-jenkins
+  - onboard-teams
+
+# ─── VALIDATE ────────────────────────────────────────────────────────────────
+validate:lint:
+  stage: validate
+  image: python:3.11-slim
+  script:
+    - pip install yamllint cfn-lint
+    - yamllint casc/
+    - cfn-lint stacks.d/*.yaml
+    - cfn-lint prestacks.d/*.yaml
+    - python3 scripts/validate_team_configs.py
+  rules:
+    - if: '$CI_MERGE_REQUEST_IID'
+    - if: '$CI_COMMIT_BRANCH == "main"'
+
+validate:helm:
+  stage: validate
+  image: alpine/helm:3.14
+  script:
+    - helm lint helm/jenkins-controller/
+    - helm lint helm/jenkins-agents/
+  rules:
+    - if: '$CI_MERGE_REQUEST_IID'
+    - if: '$CI_COMMIT_BRANCH == "main"'
+
+# ─── PACKAGE ─────────────────────────────────────────────────────────────────
+package:
+  stage: package
+  image: amazon/aws-cli:2.15
+  script:
+    - ./scripts/setenvironment.sh
+    - ./scripts/preprocessTemplates.py
+    - ./scripts/create_pipelines.py > infrapipeline.json
+    - |
+      ARTIFACT_BUCKET=$(aws ssm get-parameter \
+        --name '/devOps/tooling/artifact-bucket/name' \
+        --query 'Parameter.Value' --output text)
+    - |
+      aws s3 sync . s3://${ARTIFACT_BUCKET}/${STACKNAME}/${STACKNAME}/ \
+        --exclude ".git/*" \
+        --exclude "node_modules/*"
+    - |
+      aws codepipeline start-pipeline-execution \
+        --name "jenkins-platform-infra-pipeline"
+  rules:
+    - if: '$CI_COMMIT_BRANCH == "main"'
+  environment:
+    name: production
+
+# ─── DEPLOY INFRASTRUCTURE (triggered by CodePipeline, manual fallback) ──────
+deploy:eks-cluster:
+  stage: deploy-infra
+  image: amazon/aws-cli:2.15
+  script:
+    - ./scripts/deploy_eks_cluster.sh
+  when: manual
+  rules:
+    - if: '$CI_COMMIT_BRANCH == "main"'
+      changes:
+        - stacks.d/EKSCluster*.yaml
+        - stacks.d/NodeGroup*.yaml
+
+# ─── DEPLOY JENKINS ──────────────────────────────────────────────────────────
+deploy:jenkins-controllers:
+  stage: deploy-jenkins
+  image: alpine/helm:3.14
+  before_script:
+    - aws eks update-kubeconfig --name $EKS_CLUSTER_NAME --region $AWS_REGION
+  script:
+    - |
+      for team_config in config/teams/*.json; do
+        TEAM=$(jq -r '.teamName' $team_config)
+        CONTROLLER=$(jq -r '.controller' $team_config)
+        echo "Deploying controller for team: $TEAM"
+        helm upgrade --install jenkins-${TEAM} helm/jenkins-controller/ \
+          --namespace jenkins-controllers \
+          --create-namespace \
+          --values helm/jenkins-controller/values.yaml \
+          --values helm/jenkins-controller/values-${CONTROLLER}.yaml \
+          --set casc.configMap=jenkins-casc-${TEAM} \
+          --wait --timeout 10m
+      done
+  rules:
+    - if: '$CI_COMMIT_BRANCH == "main"'
+      changes:
+        - casc/**
+        - helm/jenkins-controller/**
+        - config/teams/**
+
+# ─── ONBOARD TEAMS ───────────────────────────────────────────────────────────
+onboard:teams:
+  stage: onboard-teams
+  image: python:3.11-slim
+  script:
+    - pip install boto3 kubernetes
+    - python3 scripts/onboard_teams.py --config-dir config/teams/
+  rules:
+    - if: '$CI_COMMIT_BRANCH == "main"'
+      changes:
+        - config/teams/**

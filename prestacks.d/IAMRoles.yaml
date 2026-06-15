@@ -1,0 +1,229 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >
+  Pre-stack: IAM Roles for Jenkins Platform.
+  IRSA roles, CodePipeline role, CodeBuild role.
+
+Parameters:
+  ClusterName:
+    Type: String
+    Default: jenkins-cicd-cluster
+  OIDCProviderArn:
+    Type: String
+    Description: EKS OIDC Provider ARN (from EKSCluster stack output)
+
+Resources:
+  # ─── JENKINS CONTROLLER IRSA ROLE ─────────────────────────────────────────
+  JenkinsControllerIRSARole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: jenkins-controller-irsa-role
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Federated: !Ref OIDCProviderArn
+            Action: sts:AssumeRoleWithWebIdentity
+            Condition:
+              StringEquals:
+                !Sub 'oidc.eks.${AWS::Region}.amazonaws.com/id/${ClusterName}:sub': 'system:serviceaccount:jenkins-controllers:jenkins-controller-sa'
+      Policies:
+        - PolicyName: JenkinsControllerPolicy
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              # SSM Parameter Store (for credentials)
+              - Effect: Allow
+                Action:
+                  - ssm:GetParameter
+                  - ssm:GetParameters
+                  - ssm:GetParametersByPath
+                Resource:
+                  - !Sub 'arn:aws:ssm:${AWS::Region}:${AWS::AccountId}:parameter/teams/*'
+                  - !Sub 'arn:aws:ssm:${AWS::Region}:${AWS::AccountId}:parameter/platform/jenkins/*'
+              # Secrets Manager
+              - Effect: Allow
+                Action:
+                  - secretsmanager:GetSecretValue
+                Resource:
+                  - !Sub 'arn:aws:secretsmanager:${AWS::Region}:${AWS::AccountId}:secret:jenkins/*'
+              # S3 (artifacts, backups)
+              - Effect: Allow
+                Action:
+                  - s3:GetObject
+                  - s3:PutObject
+                  - s3:ListBucket
+                Resource:
+                  - !Sub 'arn:aws:s3:::jenkins-artifacts-${AWS::AccountId}/*'
+                  - !Sub 'arn:aws:s3:::jenkins-backups-${AWS::AccountId}/*'
+              # ECR (pull images for builds)
+              - Effect: Allow
+                Action:
+                  - ecr:GetAuthorizationToken
+                  - ecr:BatchGetImage
+                  - ecr:GetDownloadUrlForLayer
+                Resource: '*'
+              # EKS (manage agent pods)
+              - Effect: Allow
+                Action:
+                  - eks:DescribeCluster
+                Resource:
+                  - !Sub 'arn:aws:eks:${AWS::Region}:${AWS::AccountId}:cluster/${ClusterName}'
+
+  # ─── JENKINS AGENT IRSA ROLE ───────────────────────────────────────────────
+  JenkinsAgentIRSARole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: jenkins-agent-irsa-role
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Federated: !Ref OIDCProviderArn
+            Action: sts:AssumeRoleWithWebIdentity
+            Condition:
+              StringLike:
+                !Sub 'oidc.eks.${AWS::Region}.amazonaws.com/id/${ClusterName}:sub': 'system:serviceaccount:jenkins-agents*:jenkins-agent-sa'
+      Policies:
+        - PolicyName: JenkinsAgentPolicy
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - s3:GetObject
+                  - s3:PutObject
+                Resource:
+                  - !Sub 'arn:aws:s3:::jenkins-artifacts-${AWS::AccountId}/*'
+              - Effect: Allow
+                Action:
+                  - ecr:GetAuthorizationToken
+                  - ecr:BatchCheckLayerAvailability
+                  - ecr:PutImage
+                  - ecr:InitiateLayerUpload
+                  - ecr:UploadLayerPart
+                  - ecr:CompleteLayerUpload
+                  - ecr:BatchGetImage
+                  - ecr:GetDownloadUrlForLayer
+                Resource: '*'
+
+  # ─── CODEPIPELINE ROLE ─────────────────────────────────────────────────────
+  CodePipelineRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: jenkins-platform-codepipeline-role
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: codepipeline.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/AWSCodePipeline_FullAccess
+      Policies:
+        - PolicyName: CodePipelineAccess
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - s3:GetObject
+                  - s3:PutObject
+                  - s3:GetBucketVersioning
+                Resource: '*'
+              - Effect: Allow
+                Action:
+                  - codebuild:BatchGetBuilds
+                  - codebuild:StartBuild
+                Resource: '*'
+              - Effect: Allow
+                Action:
+                  - cloudformation:*
+                Resource: '*'
+              - Effect: Allow
+                Action:
+                  - iam:PassRole
+                Resource: '*'
+                Condition:
+                  StringEquals:
+                    iam:PassedToService: cloudformation.amazonaws.com
+
+  # ─── CODEBUILD ROLE ───────────────────────────────────────────────────────
+  CodeBuildRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: jenkins-platform-codebuild-role
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: codebuild.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: CodeBuildAccess
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - logs:CreateLogGroup
+                  - logs:CreateLogStream
+                  - logs:PutLogEvents
+                Resource: '*'
+              - Effect: Allow
+                Action:
+                  - s3:GetObject
+                  - s3:PutObject
+                Resource: '*'
+              - Effect: Allow
+                Action:
+                  - ssm:GetParameter
+                  - ssm:GetParameters
+                Resource:
+                  - !Sub 'arn:aws:ssm:${AWS::Region}:${AWS::AccountId}:parameter/devOps/*'
+              - Effect: Allow
+                Action:
+                  - eks:DescribeCluster
+                  - eks:UpdateClusterConfig
+                Resource:
+                  - !Sub 'arn:aws:eks:${AWS::Region}:${AWS::AccountId}:cluster/${ClusterName}'
+
+  # ─── CLOUDFORMATION ROLE (for stack deployment) ────────────────────────────
+  CloudFormationRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: jenkins-platform-cfn-role
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: cloudformation.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/AdministratorAccess  # Scoped in production via SCP
+
+Outputs:
+  ControllerIRSARoleArn:
+    Value: !GetAtt JenkinsControllerIRSARole.Arn
+    Export:
+      Name: jenkins-platform:controller-irsa-role-arn
+  AgentIRSARoleArn:
+    Value: !GetAtt JenkinsAgentIRSARole.Arn
+    Export:
+      Name: jenkins-platform:agent-irsa-role-arn
+  CodePipelineRoleArn:
+    Value: !GetAtt CodePipelineRole.Arn
+    Export:
+      Name: jenkins-platform:codepipeline-role-arn
+  CodeBuildRoleArn:
+    Value: !GetAtt CodeBuildRole.Arn
+    Export:
+      Name: jenkins-platform:codebuild-role-arn
+  CFNRoleArn:
+    Value: !GetAtt CloudFormationRole.Arn
+    Export:
+      Name: jenkins-platform:cfn-role-arn

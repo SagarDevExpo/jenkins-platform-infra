@@ -1,0 +1,97 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >
+  Jenkins Controller Node Group - On-Demand instances for stability.
+  Controllers run on dedicated nodes with taints to prevent agent scheduling.
+
+Parameters:
+  Environment:
+    Type: String
+    AllowedValues: [dev, staging, prod]
+    Default: prod
+  ClusterName:
+    Type: String
+    Default: jenkins-cicd-cluster
+  NodeGroupName:
+    Type: String
+    Default: jenkins-controllers
+  InstanceTypes:
+    Type: CommaDelimitedList
+    Default: "m6i.xlarge,m5.xlarge"
+  DesiredSize:
+    Type: Number
+    Default: 2
+  MinSize:
+    Type: Number
+    Default: 2
+  MaxSize:
+    Type: Number
+    Default: 4
+  PrivateSubnet1:
+    Type: AWS::SSM::Parameter::Value<String>
+    Default: /network/private-subnet-1/id
+  PrivateSubnet2:
+    Type: AWS::SSM::Parameter::Value<String>
+    Default: /network/private-subnet-2/id
+  PrivateSubnet3:
+    Type: AWS::SSM::Parameter::Value<String>
+    Default: /network/private-subnet-3/id
+
+Resources:
+  # ─── NODE IAM ROLE ────────────────────────────────────────────────────────
+  NodeRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub '${ClusterName}-${NodeGroupName}-node-role'
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: ec2.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/AmazonEKSWorkerNodePolicy
+        - arn:aws:iam::aws:policy/AmazonEKS_CNI_Policy
+        - arn:aws:iam::aws:policy/AmazonEC2ContainerRegistryReadOnly
+        - arn:aws:iam::aws:policy/AmazonSSMManagedInstanceCore
+
+  # ─── CONTROLLER NODE GROUP (ON-DEMAND, TAINTED) ───────────────────────────
+  ControllerNodeGroup:
+    Type: AWS::EKS::Nodegroup
+    Properties:
+      ClusterName: !Ref ClusterName
+      NodegroupName: !Ref NodeGroupName
+      NodeRole: !GetAtt NodeRole.Arn
+      Subnets:
+        - !Ref PrivateSubnet1
+        - !Ref PrivateSubnet2
+        - !Ref PrivateSubnet3
+      InstanceTypes: !Ref InstanceTypes
+      CapacityType: ON_DEMAND  # Controllers MUST be stable
+      ScalingConfig:
+        DesiredSize: !Ref DesiredSize
+        MinSize: !Ref MinSize
+        MaxSize: !Ref MaxSize
+      Labels:
+        role: jenkins-controller
+        platform: jenkins-cicd
+      Taints:
+        - Key: dedicated
+          Value: jenkins-controller
+          Effect: NO_SCHEDULE
+      UpdateConfig:
+        MaxUnavailable: 1
+      Tags:
+        Platform: jenkins-cicd
+        Component: controller
+        Environment: !Ref Environment
+
+Outputs:
+  NodeGroupArn:
+    Value: !GetAtt ControllerNodeGroup.Arn
+    Export:
+      Name: !Sub 'jenkins-platform:${Environment}:controller-nodegroup-arn'
+  NodeRoleArn:
+    Value: !GetAtt NodeRole.Arn
+    Export:
+      Name: !Sub 'jenkins-platform:${Environment}:controller-node-role-arn'

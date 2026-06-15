@@ -1,0 +1,55 @@
+{
+  "teamName": "data-engineering",
+  "displayName": "Data Engineering",
+  "controller": "controller-b",
+  "folder": "data-engineering",
+  "ownerGroup": "team-data-eng",
+  "slackChannel": "#data-eng-ci",
+  "repositories": [
+    {
+      "name": "etl-pipelines",
+      "url": "https://gitlab.internal/data-eng/etl-pipelines.git",
+      "branch": "main",
+      "pipelineType": "python-etl"
+    },
+    {
+      "name": "data-platform-cdk",
+      "url": "https://gitlab.internal/data-eng/data-platform-cdk.git",
+      "branch": "main",
+      "pipelineType": "cdk-deploy"
+    }
+  ],
+  "credentials": [
+    {
+      "id": "data-eng-snowflake-token",
+      "type": "secretText",
+      "ssmPath": "/teams/data-eng/snowflake-token"
+    }
+  ],
+  "sharedLibrary": {
+    "name": "jenkins-shared-library",
+    "version": "main",
+    "implicit": true
+  },
+  "resourceQuota": {
+    "maxConcurrentBuilds": 15,
+    "cpuRequest": "30",
+    "cpuLimit": "60",
+    "memoryRequest": "60Gi",
+    "memoryLimit": "120Gi",
+    "maxPods": 30
+  },
+  "agentConfig": {
+    "defaultLabel": "docker",
+    "allowedLabels": ["docker", "dind", "large", "hpc"],
+    "maxJobDuration": 7200,
+    "spotOnly": false
+  },
+  "notifications": {
+    "slack": {
+      "channel": "#data-eng-ci",
+      "onFailure": true,
+      "onRecovery": true
+    }
+  }
+}

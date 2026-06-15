@@ -1,0 +1,185 @@
+# ═══════════════════════════════════════════════════════════════════════════════
+# Kubernetes Storage Manifests for Jenkins on EFS
+# ═══════════════════════════════════════════════════════════════════════════════
+# These manifests configure EFS-backed persistent storage for Jenkins controllers.
+#
+# WHY EFS OVER EBS (gp3):
+# ┌────────────────────────────────────────────────────────────────────────────┐
+# │  Scenario: Node failure in AZ-1                                            │
+# │                                                                            │
+# │  With EBS (ReadWriteOnce):                                                 │
+# │    1. Pod on node-1 (AZ-1) dies                                            │
+# │    2. EBS volume must DETACH from dead node (can take 2-6 min)             │
+# │    3. K8s schedules pod on node-2 (must be same AZ!)                       │
+# │    4. EBS ATTACHES to node-2                                               │
+# │    5. Pod starts → total downtime: 3-8 minutes                             │
+# │                                                                            │
+# │  With EFS (ReadWriteMany):                                                 │
+# │    1. Pod on node-1 (AZ-1) dies                                            │
+# │    2. K8s schedules pod on node-2 (ANY AZ - mount target exists)           │
+# │    3. Pod mounts EFS instantly (NFS mount, no detach needed)               │
+# │    4. Pod starts → total downtime: 30-60 seconds                           │
+# │                                                                            │
+# │  EFS = instant failover across AZs                                         │
+# └────────────────────────────────────────────────────────────────────────────┘
+#
+# DEPLOYMENT ORDER:
+#   1. EFS CSI Driver (deployed via EKS Addon in EKSCluster.yaml)
+#   2. StorageClass (this file)
+#   3. PersistentVolumes (this file)
+#   4. PersistentVolumeClaims (this file)
+#   5. Jenkins Helm chart references the PVC
+# ═══════════════════════════════════════════════════════════════════════════════
+
+---
+# ─── STORAGE CLASS ───────────────────────────────────────────────────────────
+# Tells Kubernetes to use the EFS CSI driver for provisioning
+apiVersion: storage.k8s.io/v1
+kind: StorageClass
+metadata:
+  name: efs-sc
+  labels:
+    platform: jenkins-cicd
+    managed-by: jenkins-platform-infra
+provisioner: efs.csi.aws.com
+parameters:
+  provisioningMode: efs-ap          # Use EFS Access Points
+  fileSystemId: "${EFS_FILESYSTEM_ID}"  # Replaced by deploy script
+  directoryPerms: "755"
+  uid: "1000"                       # Jenkins user
+  gid: "1000"                       # Jenkins group
+mountOptions:
+  - tls                             # Encrypt in transit (NFS over TLS)
+  - iam                             # Use IAM for authorization
+reclaimPolicy: Retain               # NEVER delete EFS data on PV release
+volumeBindingMode: Immediate
+
+---
+# ─── PERSISTENT VOLUME: Controller A ────────────────────────────────────────
+# Static PV pointing to a specific EFS Access Point for Controller A's JENKINS_HOME
+apiVersion: v1
+kind: PersistentVolume
+metadata:
+  name: jenkins-controller-a-pv
+  labels:
+    platform: jenkins-cicd
+    controller: controller-a
+spec:
+  capacity:
+    storage: 50Gi  # EFS is elastic - this is a Kubernetes formality
+  volumeMode: Filesystem
+  accessModes:
+    - ReadWriteMany  # KEY: allows pod to reschedule to any node
+  persistentVolumeReclaimPolicy: Retain
+  storageClassName: efs-sc
+  csi:
+    driver: efs.csi.aws.com
+    # Format: <filesystem-id>::<access-point-id>
+    volumeHandle: "${EFS_FILESYSTEM_ID}::${EFS_AP_CONTROLLER_A}"
+    volumeAttributes:
+      encryptInTransit: "true"
+
+---
+# ─── PERSISTENT VOLUME: Controller B ────────────────────────────────────────
+apiVersion: v1
+kind: PersistentVolume
+metadata:
+  name: jenkins-controller-b-pv
+  labels:
+    platform: jenkins-cicd
+    controller: controller-b
+spec:
+  capacity:
+    storage: 50Gi
+  volumeMode: Filesystem
+  accessModes:
+    - ReadWriteMany
+  persistentVolumeReclaimPolicy: Retain
+  storageClassName: efs-sc
+  csi:
+    driver: efs.csi.aws.com
+    volumeHandle: "${EFS_FILESYSTEM_ID}::${EFS_AP_CONTROLLER_B}"
+    volumeAttributes:
+      encryptInTransit: "true"
+
+---
+# ─── PERSISTENT VOLUME: Shared Cache ────────────────────────────────────────
+# Shared across controllers for artifact caches, Maven/Gradle caches
+apiVersion: v1
+kind: PersistentVolume
+metadata:
+  name: jenkins-shared-cache-pv
+  labels:
+    platform: jenkins-cicd
+    purpose: shared-cache
+spec:
+  capacity:
+    storage: 100Gi
+  volumeMode: Filesystem
+  accessModes:
+    - ReadWriteMany
+  persistentVolumeReclaimPolicy: Retain
+  storageClassName: efs-sc
+  csi:
+    driver: efs.csi.aws.com
+    volumeHandle: "${EFS_FILESYSTEM_ID}::${EFS_AP_SHARED_CACHE}"
+    volumeAttributes:
+      encryptInTransit: "true"
+
+---
+# ─── PERSISTENT VOLUME CLAIM: Controller A ──────────────────────────────────
+# Referenced by Helm: persistence.existingClaim=jenkins-controller-a-pvc
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: jenkins-controller-a-pvc
+  namespace: jenkins-controllers
+  labels:
+    platform: jenkins-cicd
+    controller: controller-a
+spec:
+  accessModes:
+    - ReadWriteMany
+  storageClassName: efs-sc
+  resources:
+    requests:
+      storage: 50Gi  # Kubernetes formality - EFS is elastic
+  volumeName: jenkins-controller-a-pv  # Bind to specific PV
+
+---
+# ─── PERSISTENT VOLUME CLAIM: Controller B ──────────────────────────────────
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: jenkins-controller-b-pvc
+  namespace: jenkins-controllers
+  labels:
+    platform: jenkins-cicd
+    controller: controller-b
+spec:
+  accessModes:
+    - ReadWriteMany
+  storageClassName: efs-sc
+  resources:
+    requests:
+      storage: 50Gi
+  volumeName: jenkins-controller-b-pv
+
+---
+# ─── PERSISTENT VOLUME CLAIM: Shared Cache ──────────────────────────────────
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: jenkins-shared-cache-pvc
+  namespace: jenkins-controllers
+  labels:
+    platform: jenkins-cicd
+    purpose: shared-cache
+spec:
+  accessModes:
+    - ReadWriteMany
+  storageClassName: efs-sc
+  resources:
+    requests:
+      storage: 100Gi
+  volumeName: jenkins-shared-cache-pv

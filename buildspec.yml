@@ -1,0 +1,43 @@
+version: 0.2
+
+env:
+  parameter-store:
+    ARTIFACT_BUCKET: "/devOps/tooling/artifact-bucket/name"
+
+phases:
+  install:
+    runtime-versions:
+      python: 3.11
+      nodejs: 18
+    commands:
+      - pip install yamllint cfn-lint
+      - npm install -g jsonlint
+
+  pre_build:
+    commands:
+      - export COMMIT_HASH=$(git rev-parse --short HEAD 2>/dev/null || echo "codebuild")
+      - echo "Validating templates..."
+      - yamllint -d relaxed casc/
+      - cfn-lint stacks.d/*.yaml
+      - cfn-lint prestacks.d/*.yaml
+      - python3 scripts/validate_team_configs.py
+      - echo "Validation passed"
+
+  build:
+    commands:
+      - source scripts/setenvironment.sh
+      - echo "Packaging artifacts to S3..."
+      - |
+        aws s3 sync . s3://${ARTIFACT_BUCKET}/${STACKNAME}/${STACKNAME}/ \
+          --exclude ".git/*" \
+          --exclude "node_modules/*" \
+          --exclude "*.md" \
+          --delete
+
+artifacts:
+  files:
+    - '**/*'
+  exclude-paths:
+    - '.git/**'
+    - 'node_modules/**'
+    - 'docs/**'
