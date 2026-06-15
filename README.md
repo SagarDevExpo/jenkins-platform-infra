@@ -31,7 +31,7 @@ flowchart TB
     Controller --> LargeAgent
 ```
 
-See `docs/architecture.md` for the full architecture documentation and Mermaid
+See `ARCHITECTURE.md` for the full architecture documentation and Mermaid
 diagrams.
 
 ## Directory Structure
@@ -92,8 +92,7 @@ jenkins-platform-infra/
 │   └── dashboards/
 │       └── jenkins-platform-health.json  # Grafana dashboard
 │
-└── docs/
-    └── architecture.md          # Current platform architecture + Mermaid diagrams
+└── ARCHITECTURE.md              # Current platform architecture + Mermaid diagrams
 ```
 
 ## Team Onboarding (Self-Service)
@@ -132,7 +131,7 @@ Jenkins uses separate storage tiers for separate jobs:
 | Default/DinD/Critical agents | Ephemeral pod storage | job workspace / `/tmp` | Short-lived CI work that can be recreated |
 | Large EDA/HPC agents | FSx for Lustre | `/workspace` | High-throughput source trees, simulations, compiler output, caches |
 
-The detailed flow is documented in `docs/architecture.md`.
+The detailed flow is documented in `ARCHITECTURE.md`.
 
 ## Disaster Recovery
 
